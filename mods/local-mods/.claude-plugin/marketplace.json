@@ -1,0 +1,21 @@
+{
+  "name": "local-mods",
+  "owner": {
+    "name": "itamar"
+  },
+  "metadata": {
+    "description": "Mods kept locally. usage-bars copied from jpzrdev/claude-mods @ 6c78366 (reviewed 2026-10-10). token-ledger copied from Arunjay4213/claude-mods @ d4fffd7 (reviewed 2026-10-11)."
+  },
+  "plugins": [
+    {
+      "name": "usage-bars",
+      "source": "./usage-bars",
+      "description": "Session (5h) and weekly usage bars above the prompt."
+    },
+    {
+      "name": "token-ledger",
+      "source": "./token-ledger",
+      "description": "Session cost and last turn's tokens in the status line; /ledger for per-turn table."
+    }
+  ]
+}

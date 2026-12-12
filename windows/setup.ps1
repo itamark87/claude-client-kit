@@ -1,0 +1,777 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Prepares a client PC for a temporary Claude Code support session.
+
+.DESCRIPTION
+    Start it with setup.cmd (double-click, no "Run as administrator").
+      1. Creates a System Restore point (one UAC prompt, elevated child process).
+      2. Records the machine's starting state in C:\ClaudeSupport\state.json.
+      3. Installs Claude Code with the official native installer.
+      4. Writes a launcher that keeps ALL Claude data in C:\ClaudeSupport\config
+         (CLAUDE_CONFIG_DIR), so the client's own profile is never touched.
+      5. Logs in (browser opens in an InPrivate window) and starts Claude Code
+         in C:\ClaudeSupport\work.
+    Safe to run twice: the first run's state snapshot is kept, finished steps are skipped.
+
+.PARAMETER DryRun
+    Show what would be done without changing anything.
+.PARAMETER LoginEmail
+    Optional. Pre-fills the email on the claude.ai sign-in page.
+#>
+[CmdletBinding()]
+param(
+    [switch]$DryRun,
+    [switch]$SkipRestorePoint,
+    [string]$LoginEmail = '',
+    # Classic mode: Claude Code in a visible window on this PC, answering in English.
+    # Default: Remote Control, driven from claude.ai/code or the Claude app, window hidden.
+    [switch]$Local,
+    # Internal: elevated child mode that only creates the restore point.
+    [switch]$RestorePointOnly,
+    [switch]$EnableProtection,
+    [string]$ResultFile = ''
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+
+# ---------------------------------------------------------------------------
+# Fixed locations. Keep in sync with cleanup.ps1.
+# ---------------------------------------------------------------------------
+$SupportRoot  = 'C:\ClaudeSupport'
+$ConfigDir    = Join-Path $SupportRoot 'config'
+$WorkDir      = Join-Path $SupportRoot 'work'
+$StateFile    = Join-Path $SupportRoot 'state.json'
+$LogFile      = Join-Path $SupportRoot 'setup.log'
+$Launcher     = Join-Path $SupportRoot 'claude-support.cmd'
+$RcLauncher   = Join-Path $SupportRoot 'claude-remote.cmd'
+$RcPidFile    = Join-Path $SupportRoot 'remote.pid'
+$RcSettings   = Join-Path $SupportRoot 'remote-settings.json'
+$DownloadDir  = Join-Path $SupportRoot 'downloads'
+# RustDesk, for remote access after the first (AnyDesk) connection. Pinned version and
+# SHA-256 from the GitHub release, so only this exact file is ever installed.
+$RustDeskUrl    = 'https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-x86_64.msi'
+$RustDeskSha256 = '27f6bfb48a93d524860dd7f4a79e349be14b6dc71295746cf132a060ba4869c8'
+$RustDeskExe    = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
+$BrowserShim  = Join-Path $SupportRoot 'open-inprivate.cmd'
+$ClaudeExe    = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+$VersionsDir  = Join-Path $env:USERPROFILE '.local\share\claude\versions'
+$InstallerUrl = 'https://claude.ai/install.ps1'
+$MinFreeMBForInstall      = 1024  # 762 MB was not enough in testing (download + copy)
+$MinFreeMBForRestorePoint = 2048
+$RestorePointTimeoutSec   = 300
+
+# %TEMP% can be an 8.3 short path (C:\Users\860D~1\... for a Hebrew user name); use the
+# long form so the keys match cleanup.ps1 and Remove-Item works there.
+$TempDir = (Get-Item -LiteralPath $env:TEMP).FullName
+
+# Paths whose pre-visit existence is recorded, so cleanup.ps1 removes only what we created.
+$TrackedPaths = @(
+    (Join-Path $env:USERPROFILE '.local\bin\claude.exe'),
+    (Join-Path $env:USERPROFILE '.local\share\claude'),
+    (Join-Path $env:USERPROFILE '.local\state\claude'),
+    (Join-Path $env:USERPROFILE '.cache\claude'),
+    (Join-Path $env:USERPROFILE '.claude'),
+    (Join-Path $env:USERPROFILE '.claude.json'),
+    (Join-Path $TempDir 'claude'),
+    (Join-Path $env:LOCALAPPDATA 'claude-cli-nodejs'),
+    (Join-Path $env:LOCALAPPDATA 'npm-cache'),
+    (Join-Path $env:USERPROFILE '.local\bin'),
+    (Join-Path $env:USERPROFILE '.local\share'),
+    (Join-Path $env:USERPROFILE '.local\state'),
+    (Join-Path $env:USERPROFILE '.local'),
+    (Join-Path $env:USERPROFILE '.cache'),
+    (Join-Path $env:APPDATA 'npm')
+)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+function Write-Log([string]$Message, [string]$Level = 'INFO') {
+    if ($DryRun -or -not (Test-Path $SupportRoot)) { return }
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Add-Content -Path $LogFile -Value $line -Encoding UTF8
+}
+
+function Say([string]$Text, [string]$Color = 'Gray', [string]$Level = 'INFO') {
+    Write-Host $Text -ForegroundColor $Color
+    Write-Log $Text $Level
+}
+
+function Invoke-Step([string]$Description, [scriptblock]$Action) {
+    if ($DryRun) { Write-Host "[DryRun] $Description" -ForegroundColor Cyan; return }
+    Write-Log "STEP: $Description"
+    & $Action
+}
+
+function Show-Dialog([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information') {
+    # Right-to-left message box, kept on top of the console window.
+    Add-Type -AssemblyName System.Windows.Forms
+    $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+    $opts  = [System.Windows.Forms.MessageBoxOptions]::RtlReading -bor
+             [System.Windows.Forms.MessageBoxOptions]::RightAlign
+    try {
+        return [System.Windows.Forms.MessageBox]::Show($owner, $Text, 'Claude Support', $Buttons, $Icon,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2, $opts)
+    } finally { $owner.Dispose() }
+}
+
+function Confirm-Dialog([string]$Text) {
+    if ($DryRun) { Write-Host "[DryRun] would ask: $Text" -ForegroundColor Cyan; return $false }
+    return (Show-Dialog $Text 'YesNo' 'Question') -eq 'Yes'
+}
+
+function Test-IsElevated {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-UserPath {
+    # Raw value, so %VARIABLES% stay unexpanded and cleanup can compare exactly.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    try { return [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } finally { $key.Close() }
+}
+
+function Get-ClaudeCredentialTargets {
+    # Windows Credential Manager entries that mention Claude/Anthropic (read-only).
+    $lines = & cmdkey.exe /list 2>$null
+    @($lines | Where-Object { $_ -match '^\s*Target:\s*(.+)$' } |
+        ForEach-Object { ($_ -replace '^\s*Target:\s*', '').Trim() } |
+        Where-Object { $_ -match 'claude|anthropic' })
+}
+
+function Read-TextDialog([string]$Prompt, [string]$Default = '') {
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    return [Microsoft.VisualBasic.Interaction]::InputBox($Prompt, 'Claude Support', $Default).Trim()
+}
+
+# The Remote Control console runs hidden. Its window is found through the conhost
+# process recorded in $RcPidFile (the window title can't be used: Claude Code changes it).
+function Initialize-WindowApi {
+    if ('ClaudeSupport.Win' -as [type]) { return }
+    Add-Type -Namespace ClaudeSupport -Name Win -MemberDefinition @'
+public delegate bool EnumProc(IntPtr h, IntPtr l);
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+public static IntPtr FindConsole(uint pid) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate (IntPtr h, IntPtr l) {
+        uint p; GetWindowThreadProcessId(h, out p);
+        if (p != pid) return true;
+        var sb = new System.Text.StringBuilder(64); GetClassName(h, sb, 64);
+        if (sb.ToString() == "ConsoleWindowClass") { found = h; return false; }
+        return true;
+    }, IntPtr.Zero);
+    return found;
+}
+'@
+}
+
+function Get-RcWindow {
+    # Returns the hidden/visible Remote Control console window, or IntPtr.Zero.
+    if (-not (Test-Path -LiteralPath $RcPidFile)) { return [IntPtr]::Zero }
+    $rcPid = 0
+    if (-not [int]::TryParse((Get-Content -LiteralPath $RcPidFile -Raw).Trim(), [ref]$rcPid)) { return [IntPtr]::Zero }
+    $p = Get-Process -Id $rcPid -ErrorAction SilentlyContinue
+    if (-not $p -or $p.ProcessName -ne 'conhost') { return [IntPtr]::Zero }
+    Initialize-WindowApi
+    # Windows reports a console window as owned by its first client process (the cmd.exe
+    # that conhost started), not by conhost itself, so look under conhost's children too.
+    $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $rcPid" -ErrorAction SilentlyContinue |
+        ForEach-Object { [uint32]$_.ProcessId })
+    foreach ($id in @([uint32]$rcPid) + $children) {
+        $h = [ClaudeSupport.Win]::FindConsole($id)
+        if ($h -ne [IntPtr]::Zero) { return $h }
+    }
+    return [IntPtr]::Zero
+}
+
+# ---------------------------------------------------------------------------
+# Restore point (runs in the elevated child)
+# ---------------------------------------------------------------------------
+function Test-SystemProtectionEnabled {
+    # SPP lists the volumes that have System Protection on, e.g. "...:(C%3A)".
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SPP\Clients'
+    $name = '{09F7EDC5-294E-4180-AF6A-FB0E6A0E9513}'
+    $drive = $env:SystemDrive.TrimEnd(':')
+    try {
+        $value = (Get-ItemProperty -Path $key -Name $name -ErrorAction Stop).$name
+        return [bool](@($value) -match "\($drive%3A\)")
+    } catch { return $false }
+}
+
+function New-SupportRestorePoint {
+    # No UI here: this process runs hidden, and a dialog from it can end up invisible
+    # behind other windows while setup waits forever. The parent asks the questions.
+    $result = [ordered]@{ status = 'unknown'; message = ''; enabledProtection = $false; lastRestorePoint = '' }
+    try {
+        if (-not (Test-SystemProtectionEnabled)) {
+            if (-not $EnableProtection) {
+                $result.status = 'protection-off'; $result.message = 'System Protection is off.'
+                return $result
+            }
+            Enable-ComputerRestore -Drive "$env:SystemDrive\"
+            $result.enabledProtection = $true
+        }
+
+        $last = Get-ComputerRestorePoint -ErrorAction SilentlyContinue |
+            Sort-Object SequenceNumber | Select-Object -Last 1
+        if ($last) {
+            $result.lastRestorePoint = [Management.ManagementDateTimeConverter]::ToDateTime($last.CreationTime).ToString('yyyy-MM-dd HH:mm')
+        }
+
+        $desc = 'Before Itamar support session {0}' -f (Get-Date -Format 'yyyy-MM-dd')
+        $warn = $null
+        Checkpoint-Computer -Description $desc -RestorePointType MODIFY_SETTINGS `
+            -WarningVariable warn -WarningAction SilentlyContinue
+        if ($warn) {
+            # Windows allows one restore point per 24 hours by default; it only warns.
+            $result.status = 'throttled'; $result.message = ($warn | Out-String).Trim()
+        } else {
+            $result.status = 'created'
+        }
+    } catch {
+        $result.status = 'failed'; $result.message = $_.Exception.Message
+    }
+    return $result
+}
+
+function New-RpResult([string]$Status, [string]$Message) {
+    [pscustomobject]@{ status = $Status; message = $Message; enabledProtection = $false; lastRestorePoint = '' }
+}
+
+function Invoke-RestorePointChild([bool]$Enable) {
+    # Runs this script elevated (one UAC prompt) in restore-point-only mode, with a time limit.
+    $resultFile = Join-Path $SupportRoot 'restorepoint.json'
+    Remove-Item $resultFile -ErrorAction SilentlyContinue
+    $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                   '-File', "`"$PSCommandPath`"", '-RestorePointOnly', '-ResultFile', "`"$resultFile`"")
+    if ($Enable) { $childArgs += '-EnableProtection' }
+    try {
+        $proc = Start-Process powershell.exe -Verb RunAs -PassThru -ArgumentList $childArgs
+    } catch {
+        return New-RpResult 'declined' 'UAC prompt was declined.'
+    }
+    if (-not $proc.WaitForExit($RestorePointTimeoutSec * 1000)) {
+        # Can't stop an elevated process from here; Windows finishes or abandons it on its own.
+        return New-RpResult 'timeout' "No result after $RestorePointTimeoutSec seconds."
+    }
+    if (Test-Path $resultFile) {
+        $r = Get-Content $resultFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        Remove-Item $resultFile -ErrorAction SilentlyContinue
+        return $r
+    }
+    return New-RpResult 'failed' 'No result from elevated process.'
+}
+
+if ($RestorePointOnly) {
+    $r = New-SupportRestorePoint
+    $r | ConvertTo-Json | Set-Content -Path $ResultFile -Encoding UTF8
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+Write-Host ''
+Say '=== Preparing this PC for a Claude Code support session ===' 'White'
+if ($DryRun) { Say 'DryRun: only showing what would be done. Nothing is changed.' 'Cyan' }
+
+# A click inside the classic console starts "Select" mode, which freezes the script
+# until Esc is pressed. Turn QuickEdit off for this console window only.
+try {
+    Add-Type -Namespace ClaudeSupport -Name ConsoleMode -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int nStdHandle);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint mode);
+'@
+    $hIn = [ClaudeSupport.ConsoleMode]::GetStdHandle(-10)
+    $mode = 0
+    if ([ClaudeSupport.ConsoleMode]::GetConsoleMode($hIn, [ref]$mode)) {
+        [void][ClaudeSupport.ConsoleMode]::SetConsoleMode($hIn, ($mode -band (-bnot 0x40)) -bor 0x80)
+    }
+} catch { }
+
+# 1. Guards ----------------------------------------------------------------
+$consoleUser = (Get-CimInstance Win32_ComputerSystem).UserName
+$thisUser = "$env:USERDOMAIN\$env:USERNAME"
+if ($consoleUser -and ($consoleUser -ne $thisUser)) {
+    Say "This script runs as $thisUser, but the signed-in user is $consoleUser." 'Red' 'ERROR'
+    Say 'That would install into the wrong profile. Close this and double-click setup.cmd normally.' 'Red' 'ERROR'
+    exit 1
+}
+if (Test-IsElevated) {
+    $q = "הסקריפט רץ עם הרשאות מנהל, ולכן גם Claude Code ירוץ עם הרשאות מנהל.`n`nעדיף לסגור ולהפעיל את setup.cmd בלחיצה כפולה רגילה, בלי 'הפעל כמנהל'.`n`nלהמשיך בכל זאת?"
+    if (-not $DryRun -and (Show-Dialog $q 'YesNo' 'Warning') -ne 'Yes') { exit 1 }
+}
+
+# Already running in Remote Control mode? Then this run only shows or hides its window.
+$rcWindow = Get-RcWindow
+if ($rcWindow -ne [IntPtr]::Zero) {
+    if ($DryRun) { Say '[DryRun] Remote Control is running; would show or hide its window.' 'Cyan'; exit 0 }
+    if ([ClaudeSupport.Win]::IsWindowVisible($rcWindow)) {
+        [void][ClaudeSupport.Win]::ShowWindow($rcWindow, 0)   # SW_HIDE
+        Say 'Claude Code is still running. Its window is hidden again.' 'Green'
+    } else {
+        [void][ClaudeSupport.Win]::ShowWindow($rcWindow, 9)   # SW_RESTORE
+        [void][ClaudeSupport.Win]::SetForegroundWindow($rcWindow)
+        Say 'Claude Code is running. Its window is shown. Run setup again to hide it.' 'Green'
+    }
+    exit 0
+}
+
+# Free space: the native install needs a few hundred MB, and a restore point on a
+# nearly full disk can hang (seen in testing with 25 MB free). A rerun with Claude Code
+# already installed in this visit needs neither, so it is not stopped (seen in testing
+# with 746 MB free).
+$freeMB = [int]((Get-PSDrive $env:SystemDrive.TrimEnd(':')).Free / 1MB)
+$isRerun = (Test-Path -LiteralPath $StateFile) -and (Test-Path -LiteralPath $ClaudeExe)
+if ($freeMB -lt $MinFreeMBForInstall -and -not $isRerun) {
+    $msg = "יש רק $freeMB MB פנויים בכונן $env:SystemDrive. ההתקנה צריכה לפחות $MinFreeMBForInstall MB.`n`nפנה מקום ונסה שוב. לדוגמה: ניקוי הדיסק, או ריקון סל המחזור."
+    Say "Only $freeMB MB free on $env:SystemDrive; at least $MinFreeMBForInstall MB is needed. Stopping." 'Red' 'ERROR'
+    if (-not $DryRun) { Show-Dialog $msg 'OK' 'Error' | Out-Null }
+    exit 1
+}
+
+# 2. Folders ---------------------------------------------------------------
+foreach ($dir in @($SupportRoot, $ConfigDir, $WorkDir)) {
+    if (-not (Test-Path $dir)) {
+        Invoke-Step "Create folder $dir" { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    }
+}
+Say "Log: $LogFile"
+
+# 3. Starting state (only on the first run, so a rerun can't mistake our install for the client's)
+if (Test-Path $StateFile) {
+    $state = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    Say "Found the starting state from an earlier run ($($state.createdAt)). Keeping it as is." 'Yellow'
+} else {
+    $existed = [ordered]@{}
+    foreach ($p in $TrackedPaths) { $existed[$p] = [bool](Test-Path -LiteralPath $p) }
+    $state = [ordered]@{
+        version          = 1
+        createdAt        = (Get-Date).ToString('s')
+        user             = $thisUser
+        userProfile      = $env:USERPROFILE
+        tempDir          = $TempDir
+        preexisting      = [ordered]@{
+            git    = [bool](Get-Command git.exe -ErrorAction SilentlyContinue)
+            node   = [bool](Get-Command node.exe -ErrorAction SilentlyContinue)
+            claude = [bool](Get-Command claude -ErrorAction SilentlyContinue) -or (Test-Path $ClaudeExe)
+        }
+        pathsExisted     = $existed
+        # Left over from an earlier, removed install; cleanup deletes only versions not listed here.
+        versionsBefore   = @(if (Test-Path -LiteralPath $VersionsDir) { Get-ChildItem -LiteralPath $VersionsDir -Force | ForEach-Object { [string]$_.Name } })
+        userPathBefore   = Get-UserPath
+        credentialTargetsBefore = @(Get-ClaudeCredentialTargets)
+        restorePoint     = $null
+        installedClaude  = $false
+    }
+    Invoke-Step "Record starting state in $StateFile" {
+        $state | ConvertTo-Json -Depth 5 | Set-Content -Path $StateFile -Encoding UTF8
+    }
+    $state = $state | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+}
+Say ('Before this visit: Git={0}  Node={1}  Claude={2}' -f $state.preexisting.git, $state.preexisting.node, $state.preexisting.claude)
+
+function Save-State { if (-not $DryRun) { $state | ConvertTo-Json -Depth 5 | Set-Content -Path $StateFile -Encoding UTF8 } }
+
+# Client name and reply language, asked once per visit (a rerun reuses them).
+foreach ($k in @('clientName', 'language', 'rustDesk')) {
+    if (-not $state.PSObject.Properties[$k]) { $state | Add-Member -NotePropertyName $k -NotePropertyValue $null }
+}
+if ($Local) {
+    # The classic console has no right-to-left support, so a local session answers in English.
+    $state.language = 'en'
+} elseif ($DryRun) {
+    Write-Host '[DryRun] would ask for the client name and the reply language' -ForegroundColor Cyan
+} else {
+    while (-not $state.clientName) {
+        $state.clientName = Read-TextDialog "שם הלקוח:`n`nהשם יופיע בשם הסשן ב-claude.ai/code, כדי שתמצא אותו אחר כך."
+        if (-not $state.clientName -and -not (Confirm-Dialog 'לא הוזן שם. לנסות שוב?')) { exit 1 }
+    }
+    if (-not $state.language) {
+        $state.language = $(if ((Show-Dialog 'ש-Claude יענה בעברית?' 'YesNo' 'Question') -eq 'Yes') { 'he' } else { 'en' })
+    }
+    Save-State
+}
+$SessionName = '{0} - {1}' -f $state.clientName, (Get-Date -Format 'dd.MM.yyyy')
+if (-not $Local) { Say "Client: $($state.clientName). Replies in: $(if ($state.language -eq 'he') { 'Hebrew' } else { 'English' })." }
+
+# 4. Restore point ---------------------------------------------------------
+$rpDoneToday = $state.restorePoint -and $state.restorePoint.status -in @('created', 'throttled') -and
+               $state.restorePoint.date -eq (Get-Date -Format 'yyyy-MM-dd')
+if ($SkipRestorePoint) {
+    Say 'Skipping the restore point (-SkipRestorePoint).' 'Yellow' 'WARN'
+} elseif ($rpDoneToday) {
+    Say 'Restore point already handled today by an earlier run.'
+} else {
+    $rp = $null
+    Invoke-Step 'Create a restore point (elevated helper)' {
+        if ($freeMB -lt $MinFreeMBForRestorePoint) {
+            $script:rp = New-RpResult 'low-disk' "Only $freeMB MB free on $env:SystemDrive."
+            return
+        }
+        Say 'Creating a restore point. Windows will ask for admin approval; this can take a minute or two...' 'White'
+        $script:rp = Invoke-RestorePointChild $false
+        if ($script:rp.status -eq 'protection-off') {
+            $q = "הגנת המערכת כבויה בכונן $env:SystemDrive, ולכן אי אפשר ליצור נקודת שחזור.`n`nלהפעיל אותה עכשיו? זה ישמור נקודת שחזור לפני הביקור."
+            if ((Show-Dialog $q 'YesNo' 'Warning') -eq 'Yes') {
+                $script:rp = Invoke-RestorePointChild $true
+            } else {
+                $script:rp = New-RpResult 'skipped' 'System Protection is off; user declined to enable it.'
+            }
+        }
+    }
+    if ($rp) {
+        switch ($rp.status) {
+            'created'   { Say 'Restore point created.' 'Green' }
+            'low-disk'  { Say "WARNING: only $freeMB MB free on C:. A restore point on a nearly full disk can hang, so it was skipped." 'Yellow' 'WARN' }
+            'timeout'   { Say "WARNING: the restore point did not finish within $($RestorePointTimeoutSec / 60) minutes. Continuing without it." 'Yellow' 'WARN' }
+            'throttled' { Say "WARNING: Windows made no new restore point, because one was already made in the last 24 hours. Latest: $($rp.lastRestorePoint)" 'Yellow' 'WARN' }
+            default     { Say "WARNING: no restore point ($($rp.status)): $($rp.message)" 'Yellow' 'WARN' }
+        }
+        if ($rp.enabledProtection) { Say 'System Protection was turned on for drive C, as you approved.' 'Yellow' 'WARN' }
+        if ($rp.status -notin @('created', 'throttled')) {
+            if (-not (Confirm-Dialog "לא נוצרה נקודת שחזור.`n`nלהמשיך בהתקנה בלי נקודת שחזור?")) { exit 1 }
+        }
+        $state.restorePoint = [pscustomobject]@{
+            status = $rp.status; message = $rp.message; date = (Get-Date -Format 'yyyy-MM-dd')
+            enabledProtection = $rp.enabledProtection; lastRestorePoint = $rp.lastRestorePoint
+        }
+        Save-State
+    }
+}
+
+# 4b. RustDesk (optional, stays installed for later visits) ----------------
+# Only the downloaded installer is temporary (in C:\ClaudeSupport\downloads, deleted by cleanup).
+if (Test-Path -LiteralPath $RustDeskExe) {
+    Say 'RustDesk is already installed.'
+} elseif ($Local -or $state.rustDesk -eq 'declined') {
+    # Not asked: local visit, or declined earlier in this visit.
+} elseif ($DryRun) {
+    Write-Host "[DryRun] would offer to install RustDesk from $RustDeskUrl" -ForegroundColor Cyan
+} elseif (-not (Confirm-Dialog "להתקין RustDesk לגישה מרחוק?`n`nהתוכנה תישאר במחשב גם אחרי הביקור, כדי שאפשר יהיה להתחבר בפעם הבאה. בלי סיסמה קבועה: בכל חיבור צריך את האישור של בעל המחשב.`n`nWindows יבקש אישור מנהל.")) {
+    $state.rustDesk = 'declined'; Save-State
+} else {
+    $msi = Join-Path $DownloadDir ([IO.Path]::GetFileName($RustDeskUrl))
+    try {
+        Say 'Downloading RustDesk...' 'White'
+        New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri $RustDeskUrl -OutFile $msi -UseBasicParsing
+        $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
+        if ($hash -ne $RustDeskSha256) {
+            Remove-Item -LiteralPath $msi -Force
+            throw "The downloaded file does not match the expected checksum ($hash). Not installing it."
+        }
+        Say 'Installing RustDesk. Windows will ask for admin approval...' 'White'
+        $p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart')
+        if ($p.ExitCode -ne 0) { throw "msiexec exit code $($p.ExitCode)" }
+        $state.rustDesk = 'installed'; Save-State
+        Say 'RustDesk installed. Opening it, so its ID can be read.' 'Green'
+        if (Test-Path -LiteralPath $RustDeskExe) { Start-Process $RustDeskExe }
+    } catch {
+        Say "RustDesk was not installed: $($_.Exception.Message)" 'Yellow' 'WARN'
+    }
+}
+
+# 5. Install Claude Code ---------------------------------------------------
+# All Claude data (including what the installer writes) goes to our folder.
+$env:CLAUDE_CONFIG_DIR = $ConfigDir
+if (Test-Path $ClaudeExe) {
+    Say "Claude Code is already installed at $ClaudeExe. Not reinstalling."
+} else {
+    Say 'Installing Claude Code with the official installer. This can take a minute...' 'White'
+    Invoke-Step "Run $InstallerUrl" {
+        $out = Join-Path $SupportRoot 'install-output.log'
+        $err = Join-Path $SupportRoot 'install-error.log'
+        $cmd = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm $InstallerUrl | iex"
+        $p = Start-Process powershell.exe -NoNewWindow -Wait -PassThru `
+            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd) `
+            -RedirectStandardOutput $out -RedirectStandardError $err
+        foreach ($f in @($out, $err)) {
+            if (Test-Path $f) {
+                $text = Get-Content $f -Raw -Encoding UTF8
+                if ($text) { Write-Host $text; Write-Log "installer: $text" }
+                Remove-Item $f -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not (Test-Path $ClaudeExe)) {
+            throw "Installer finished (exit $($p.ExitCode)) but $ClaudeExe was not found."
+        }
+        $state.installedClaude = $true
+        Save-State
+    }
+    if (-not $DryRun) { Say 'Claude Code installed.' 'Green' }
+}
+
+# 6. Launcher and InPrivate browser shim ----------------------------------
+$launcherText = @"
+@echo off
+rem Generated by setup.ps1. Starts Claude Code with all its data kept in $ConfigDir.
+set "CLAUDE_CONFIG_DIR=$ConfigDir"
+set "BROWSER=$BrowserShim"
+set "DISABLE_AUTOUPDATER=1"
+rem Remote Control does not work with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, and sessions
+rem started from a claude.ai project are declined while DISABLE_TELEMETRY or DO_NOT_TRACK is
+rem set (no feature flags). So only error reports are turned off.
+set "DISABLE_ERROR_REPORTING=1"
+rem Keep the account's claude.ai connectors (Gmail, Drive, ...) out of a client's PC.
+set "ENABLE_CLAUDEAI_MCP_SERVERS=false"
+cd /d "$WorkDir"
+rem %USERPROFILE% rather than a literal path: .cmd files are not Unicode, and the
+rem profile folder name may not be (e.g. a Hebrew user name).
+"%USERPROFILE%\.local\bin\claude.exe" %*
+"@
+# Remote Control in one session: no other claude.ai session or project can start work here.
+# The session name comes from CS_SESSION_NAME (set by setup.ps1), because a .cmd file
+# can't hold a Hebrew client name.
+$rcLauncherText = @"
+@echo off
+rem Generated by setup.ps1. Remote Control for this visit; driven from claude.ai/code.
+rem Server mode: one named session is ready at once, and the client's claude.ai project can
+rem start more here. --settings gives those sessions the isolation deny list; the permission
+rem mode of a project session is chosen on claude.ai (auto mode by default).
+call "$Launcher" remote-control --spawn same-dir --capacity 3 --permission-mode default --settings "$RcSettings" --name "%CS_SESSION_NAME%"
+"@
+$shimText = @"
+@echo off
+rem Generated by setup.ps1. Opens the login page in a private Edge window.
+start "" msedge --inprivate "%~1"
+"@
+Invoke-Step "Write launcher $Launcher" {
+    Set-Content -Path $Launcher -Value $launcherText -Encoding ASCII
+    Set-Content -Path $RcLauncher -Value $rcLauncherText -Encoding ASCII
+    Set-Content -Path $BrowserShim -Value $shimText -Encoding ASCII
+}
+
+# Session rules, as project files in the work folder (deleted with C:\ClaudeSupport).
+# - Windows consoles cannot show Hebrew right-to-left, so Claude answers in English.
+# - Recent versions start in "auto" permission mode; on a client PC every command is
+#   approved by hand, so the project settings force the classic prompt-for-everything mode.
+$langRule = $(if ($state.language -eq 'he') {
+@'
+- Reply in Hebrew. This session is driven from claude.ai or the Claude app, which show
+  Hebrew correctly. File names, commands and code stay as they are.
+'@
+} else {
+@'
+- This terminal cannot display Hebrew correctly (no right-to-left support).
+  Always reply in English, even when the user writes in Hebrew.
+  Hebrew file names and file contents are fine to read and work with.
+'@
+})
+$claudeMd = @'
+# Support session on a client's PC
+
+'@ + $langRule + @'
+- This is a one-off support visit on this client's PC. Nothing about it belongs in any
+  other project or session.
+- This is someone else's computer. Change only what the user asks for, and explain
+  each command before running it.
+- Stop and ask the user, and wait for a clear yes, before any of these. A general
+  request ("fix the printer") is not approval for a specific step:
+  - deleting anything (files, folders, programs, accounts, emails, browser data);
+  - installing, uninstalling or updating software;
+  - changing system settings, user accounts or passwords;
+  - touching the client's files beyond what the user asked for.
+- Before changing or deleting a file, copy it to C:\ClaudeSupport\backup first
+  (keep the original name; add a number if it exists) and say where the copy is.
+  Note: C:\ClaudeSupport is deleted at the end of the visit, so if the client
+  should keep a backup, say so before the visit ends.
+- Prefer tools that come with Windows (PowerShell, built-in settings) over
+  downloading new ones.
+- You run as a normal user, not as administrator. When a command really needs
+  admin rights, say so first, then run it elevated so Windows shows its approval
+  (UAC) window for the user to approve:
+    Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-EncodedCommand','<base64>'
+  where <base64> is the UTF-16LE Base64 of a script that ends by writing its output
+  to C:\ClaudeSupport\work\admin-output.txt (for example `... *> C:\ClaudeSupport\work\admin-output.txt`).
+  The elevated window's output is not visible to you, so read that file afterwards,
+  then delete it. If the user declines the UAC window, Start-Process fails: stop and ask.
+'@
+$projSettings = '{ "permissions": { "defaultMode": "default" }, "disableClaudeAiConnectors": true }'
+Invoke-Step "Write session rules in $WorkDir" {
+    New-Item -ItemType Directory -Path (Join-Path $WorkDir '.claude') -Force | Out-Null
+    Set-Content -Path (Join-Path $WorkDir 'CLAUDE.md') -Value $claudeMd -Encoding UTF8
+    Set-Content -Path (Join-Path $WorkDir '.claude\settings.json') -Value $projSettings -Encoding ASCII
+}
+
+# Session-wide settings in the isolated config folder (user scope there, so no trust step):
+# - read-only tools run without a prompt, anywhere on the PC; every change still asks.
+# - Itamar's mods (kit\mods\local-mods), copied next to the session so the USB can be removed.
+$KitMods     = Join-Path (Split-Path $PSScriptRoot -Parent) 'mods\local-mods'
+$SessionMods = Join-Path $SupportRoot 'mods\local-mods'
+$UserSettingsFile = Join-Path $ConfigDir 'settings.json'
+# - isolation: a Remote Control session also gets account-wide tools (Itamar's other sessions,
+#   scheduled tasks, artifacts, other Claude sessions). This visit must not see or touch them.
+$IsolationDeny = @(
+    'mcp__claude-code-remote', 'mcp__claude-artifacts',
+    'RemoteTrigger', 'CronCreate', 'CronDelete', 'CronList',
+    'SendMessage', 'ListAgents', 'ReadNotifications', 'FetchInboxMessage', 'DesignSync'
+)
+# - deletes always stop for approval, also in auto mode (the mode a claude.ai project session
+#   runs in). Tested: catches Remove-Item on its own and inside a pipeline. Not every way to
+#   delete matches a pattern; the CLAUDE.md rule covers the rest.
+$AskFirst = @(
+    'PowerShell(Remove-Item *)', 'PowerShell(ri *)', 'PowerShell(rm *)', 'PowerShell(rmdir *)',
+    'PowerShell(rd *)', 'PowerShell(del *)', 'PowerShell(erase *)', 'PowerShell(Clear-Content *)',
+    'PowerShell(Clear-RecycleBin*)', 'PowerShell(cmd /c del *)', 'PowerShell(cmd /c rd *)',
+    'PowerShell(cmd /c rmdir *)', 'PowerShell(cmd.exe /c del *)', 'PowerShell(cmd.exe /c rd *)',
+    'Bash(rm *)', 'Bash(rmdir *)', 'Bash(del *)', 'Bash(rd *)', 'Bash(cmd /c del *)', 'Bash(cmd /c rd *)'
+)
+$userSettings = [ordered]@{ permissions = [ordered]@{ allow = @('Read', 'Glob', 'Grep'); ask = $AskFirst; deny = $IsolationDeny } }
+# - Itamar's own uploaded plugins/skills sync from his account into every session, with
+#   descriptions about his personal life. Turn them off here. The list is fixed (the first
+#   visit's session has not synced yet) plus whatever an earlier session on this PC synced.
+#   Add a name here when you upload a new personal plugin or skill.
+$HiddenAccountSkills = [System.Collections.Generic.List[string]]@('shifts-to-calendar', 'council')
+foreach ($m in @(Get-ChildItem -Path (Join-Path $ConfigDir 'plugins\synced') -Filter manifest.json -Recurse -ErrorAction SilentlyContinue)) {
+    try { foreach ($p in (Get-Content -LiteralPath $m.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).plugins) { if ($p.marketplaceKind -eq 'account_uploads') { $HiddenAccountSkills.Add($p.name) } } } catch { }
+}
+foreach ($m in @(Get-ChildItem -Path (Join-Path $ConfigDir 'skills\synced') -Filter manifest.json -Recurse -ErrorAction SilentlyContinue)) {
+    try { foreach ($s in (Get-Content -LiteralPath $m.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).skills) { if ($s.source -notlike 'anthropic*') { $HiddenAccountSkills.Add($s.name) } } } catch { }
+}
+$SkillOverrides = [ordered]@{}
+foreach ($n in ($HiddenAccountSkills | Where-Object { $_ } | Select-Object -Unique)) { $SkillOverrides[$n] = 'off' }
+$userSettings['skillOverrides'] = $SkillOverrides
+if (Test-Path -LiteralPath (Join-Path $KitMods '.claude-plugin\marketplace.json')) {
+    Invoke-Step "Copy mods to $SessionMods" {
+        if (-not (Test-Path -LiteralPath $SessionMods)) {
+            New-Item -ItemType Directory -Path (Split-Path $SessionMods -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath $KitMods -Destination $SessionMods -Recurse
+        }
+    }
+    $market = Get-Content (Join-Path $KitMods '.claude-plugin\marketplace.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $enabled = [ordered]@{}
+    foreach ($pl in $market.plugins) { $enabled["$($pl.name)@$($market.name)"] = $true }
+    $userSettings['extraKnownMarketplaces'] = @{ $market.name = @{ source = [ordered]@{ source = 'directory'; path = $SessionMods } } }
+    $userSettings['enabledPlugins'] = $enabled
+} else {
+    Say "No mods found in $KitMods. Continuing without them." 'Yellow' 'WARN'
+}
+Invoke-Step "Write session settings $UserSettingsFile" {
+    # The installer already writes this file (e.g. autoUpdatesChannel), so merge into it.
+    $merged = New-Object PSObject
+    if (Test-Path -LiteralPath $UserSettingsFile) {
+        try { $merged = Get-Content -LiteralPath $UserSettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+        if ($null -eq $merged) { $merged = New-Object PSObject }
+    }
+    $allow = @($userSettings.permissions.allow)
+    if ($merged.PSObject.Properties['permissions'] -and $merged.permissions.PSObject.Properties['allow']) {
+        $allow = @(@($merged.permissions.allow) + $allow | Select-Object -Unique)
+    }
+    $perm = $(if ($merged.PSObject.Properties['permissions']) { $merged.permissions } else { New-Object PSObject })
+    $perm | Add-Member -NotePropertyName allow -NotePropertyValue $allow -Force
+    $ask = @($userSettings.permissions.ask)
+    if ($perm.PSObject.Properties['ask']) { $ask = @(@($perm.ask) + $ask | Select-Object -Unique) }
+    $perm | Add-Member -NotePropertyName ask -NotePropertyValue $ask -Force
+    $deny = @($userSettings.permissions.deny)
+    if ($perm.PSObject.Properties['deny']) { $deny = @(@($perm.deny) + $deny | Select-Object -Unique) }
+    $perm | Add-Member -NotePropertyName deny -NotePropertyValue $deny -Force
+    $merged | Add-Member -NotePropertyName permissions -NotePropertyValue $perm -Force
+    foreach ($k in @('extraKnownMarketplaces', 'enabledPlugins', 'skillOverrides')) {
+        if ($userSettings.Contains($k)) { $merged | Add-Member -NotePropertyName $k -NotePropertyValue $userSettings[$k] -Force }
+    }
+    # UTF-8 without BOM: Claude Code parses this file as strict JSON.
+    [IO.File]::WriteAllText($UserSettingsFile, ($merged | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding $false))
+    # Settings for sessions that Remote Control starts (also from a claude.ai project).
+    # An Edit rule covers every file-editing tool (a Write rule is ignored, with a warning).
+    $rcDeny = @($IsolationDeny) + @("Edit(//$($RcSettings -replace '\\','/'))")
+    $rcCfg = [ordered]@{ permissions = [ordered]@{ defaultMode = 'default'; allow = @('Read', 'Glob', 'Grep'); ask = $AskFirst; deny = $rcDeny }; skillOverrides = $SkillOverrides }
+    [IO.File]::WriteAllText($RcSettings, ($rcCfg | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+}
+
+# 7. Login -----------------------------------------------------------------
+function Test-LoggedIn {
+    & cmd.exe /c "`"$Launcher`" auth status >nul 2>nul"
+    return $LASTEXITCODE -eq 0
+}
+
+if ($DryRun) {
+    Write-Host '[DryRun] Sign in: claude auth login, in an InPrivate window' -ForegroundColor Cyan
+} elseif (Test-LoggedIn) {
+    Say 'Already signed in.' 'Green'
+} else {
+    $howTo = "התחברות לחשבון Claude:`n`n" +
+             "1. ייפתח חלון InPrivate עם דף ההתחברות של claude.ai.`n" +
+             "    אם לא נפתח: בחלון השחור יופיע קישור. פתח חלון InPrivate ב-Edge עם Ctrl+Shift+N, והדבק בו את הקישור.`n`n" +
+             "2. התחבר עם אימייל, לא עם Google, כדי שסיסמה לא תוקלד במחשב הזה.`n`n" +
+             "3. פתח בטלפון את המייל מ-Claude ולחץ על הקישור. בטלפון יופיע קוד בן 6 ספרות. הקלד אותו בדף ההתחברות במחשב.`n`n" +
+             "4. לחץ Authorize, וסגור את חלון ה-InPrivate."
+    Show-Dialog $howTo 'OK' 'Information' | Out-Null
+    Write-Host ''
+    Say '=== Sign in ===' 'White'
+    Say 'Use email, NOT Google. Open the emailed link on your phone; it shows a 6-digit code to type here.' 'Yellow'
+    Say 'If no browser window opens: open Edge InPrivate (Ctrl+Shift+N) and paste the link shown below.' 'White'
+    Write-Host ''
+    $loginArgs = 'auth login'
+    if ($LoginEmail) { $loginArgs += " --email $LoginEmail" }
+    Write-Log "STEP: claude $loginArgs"
+    & cmd.exe /c "`"$Launcher`" $loginArgs"
+    if (-not (Test-LoggedIn)) {
+        Say 'Sign-in did not finish. Run setup.cmd again; it continues from this step.' 'Red' 'ERROR'
+        Show-Dialog "ההתחברות לא הושלמה.`n`nאפשר להפעיל את setup.cmd שוב, והוא ימשיך מהשלב הזה." 'OK' 'Warning' | Out-Null
+        exit 1
+    }
+    Say 'Signed in.' 'Green'
+}
+
+# 8. Start Claude Code -----------------------------------------------------
+Write-Host ''
+Say '=== Ready ===' 'Green'
+Say "Claude Code works in $WorkDir. All its data is kept in $ConfigDir." 'White'
+Say 'Do not use --dangerously-skip-permissions. Approve each command separately.' 'Yellow'
+Say 'At the end of the visit: double-click cleanup.cmd.' 'White'
+Say 'To open Claude Code again: run setup.cmd again, or C:\ClaudeSupport\claude-support.cmd' 'Gray'
+
+if (-not $Local) {
+    # Remote Control in a hidden classic console (conhost, not Windows Terminal, so the one
+    # window can be hidden and shown again). Running setup.cmd again shows or hides it.
+    # Its two first-run questions ("Trust <folder>?" and "Enable Remote Control?") would wait
+    # forever in a hidden window, so answer them in this visit's own config first.
+    Invoke-Step 'Pre-answer the Remote Control start questions' {
+        $cfgFile = Join-Path $ConfigDir '.claude.json'
+        $cfg = if (Test-Path -LiteralPath $cfgFile) { Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json } else { New-Object psobject }
+        if (-not $cfg.PSObject.Properties['projects']) { $cfg | Add-Member -NotePropertyName projects -NotePropertyValue (New-Object psobject) }
+        $key = $WorkDir -replace '\\', '/'
+        if (-not $cfg.projects.PSObject.Properties[$key]) { $cfg.projects | Add-Member -NotePropertyName $key -NotePropertyValue (New-Object psobject) }
+        $cfg.projects.$key | Add-Member -NotePropertyName hasTrustDialogAccepted -NotePropertyValue $true -Force
+        $cfg | Add-Member -NotePropertyName remoteDialogSeen -NotePropertyValue $true -Force
+        # Node can't parse a BOM, so write UTF-8 without one.
+        [IO.File]::WriteAllText($cfgFile, ($cfg | ConvertTo-Json -Depth 50), (New-Object Text.UTF8Encoding $false))
+    }
+    Invoke-Step 'Start Claude Code with Remote Control (hidden window)' {
+        $env:CS_SESSION_NAME = $SessionName
+        $con = Start-Process (Join-Path $env:SystemRoot 'System32\conhost.exe') -WindowStyle Hidden -PassThru `
+            -ArgumentList @('cmd.exe', '/c', "`"$RcLauncher`"")
+        Set-Content -LiteralPath $RcPidFile -Value $con.Id -Encoding ASCII
+        Start-Sleep -Seconds 8
+        if ($con.HasExited) { throw 'Remote Control stopped right after starting. Run setup.cmd -Local to see why.' }
+        Say "Remote Control is running. In claude.ai/code or the Claude app, open the session: $SessionName" 'Green'
+        Say 'Run setup.cmd again to show or hide its window.' 'Gray'
+        Show-Dialog "Claude פועל ברקע, בלי חלון.`n`nפתח את claude.ai/code או את אפליקציית Claude, ובחר את הסשן:`n$SessionName`n`nכדי להציג או להסתיר את החלון: הפעל שוב את setup.cmd.`nבסוף הביקור: cleanup.cmd." 'OK' 'Information' | Out-Null
+    }
+    Write-Log 'setup finished'
+    exit 0
+}
+
+Invoke-Step 'Start Claude Code' {
+    $wt = Get-Command wt.exe -ErrorAction SilentlyContinue
+    if ($wt) {
+        # Windows Terminal renders the Claude Code interface better than the classic console.
+        Start-Process $wt.Source -ArgumentList @('-d', "`"$WorkDir`"", 'cmd.exe', '/c', "`"$Launcher`"")
+    } else {
+        & cmd.exe /c "`"$Launcher`""
+    }
+}
+Write-Log 'setup finished'
