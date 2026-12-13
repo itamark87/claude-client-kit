@@ -8,23 +8,25 @@ $ErrorActionPreference = 'Stop'
 $Repo    = 'itamark87/claude-client-kit'
 $Branch  = 'main'
 $KitDir  = 'C:\ClaudeSupport\kit'
-$Zip     = Join-Path $env:TEMP 'claude-client-kit.zip'
-$Extract = Join-Path $env:TEMP 'claude-client-kit'
+# Download inside C:\ClaudeSupport, not %TEMP%: with a non-English user name %TEMP% is a short
+# 8.3 path (C:\Users\860D~1\...), which PowerShell's file commands fail on.
+$Zip     = 'C:\ClaudeSupport\kit-download.zip'
+$Extract = 'C:\ClaudeSupport\kit-download'
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $ProgressPreference = 'SilentlyContinue'
     Write-Host "Downloading the client kit from github.com/$Repo ..." -ForegroundColor White
+    New-Item -ItemType Directory -Path (Split-Path $KitDir -Parent) -Force | Out-Null
     Invoke-WebRequest -Uri "https://github.com/$Repo/archive/refs/heads/$Branch.zip" -OutFile $Zip -UseBasicParsing
     if (Test-Path -LiteralPath $Extract) { Remove-Item -LiteralPath $Extract -Recurse -Force }
     Expand-Archive -LiteralPath $Zip -DestinationPath $Extract
     $inner = Get-ChildItem -LiteralPath $Extract -Directory | Select-Object -First 1
     if (Test-Path -LiteralPath $KitDir) { Remove-Item -LiteralPath $KitDir -Recurse -Force }
-    New-Item -ItemType Directory -Path (Split-Path $KitDir -Parent) -Force | Out-Null
     Move-Item -LiteralPath $inner.FullName -Destination $KitDir
 } finally {
-    Remove-Item -LiteralPath $Zip -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $Extract -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force }
+    if (Test-Path -LiteralPath $Extract) { Remove-Item -LiteralPath $Extract -Recurse -Force }
 }
 # Files from the internet carry a "downloaded" mark; the kit is ours, so clear it.
 Get-ChildItem -LiteralPath $KitDir -Recurse -File | Unblock-File
