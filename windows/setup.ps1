@@ -417,7 +417,7 @@ if ($Local) {
     }
     if (-not $state.useProject) {
         # With a claude.ai project, work starts from the project, so no session is opened here.
-        $q = "יש ללקוח פרויקט ב-claude.ai?`n`nכן: לא ייפתח סשן. פותחים thread מהפרויקט, על המחשב $env:COMPUTERNAME.`nלא: ייפתח סשן בשם הלקוח."
+        $q = "יש ללקוח פרויקט ב-claude.ai?`n`nכן: לא ייפתח סשן. עובדים מהפרויקט.`nלא: ייפתח סשן בשם הלקוח."
         $state.useProject = $(if ((Show-Dialog $q 'YesNo' 'Question') -eq 'Yes') { 'yes' } else { 'no' })
     }
     Save-State
@@ -781,8 +781,8 @@ if (-not $Local) {
         if ($con.HasExited) { throw 'Remote Control stopped right after starting. Run setup.cmd -Local to see why.' }
         $tail = "`n`nכדי להציג או להסתיר את החלון: הפעל שוב את setup.cmd.`nבסוף הביקור: cleanup.cmd."
         if ($state.useProject -eq 'yes') {
-            Say "Remote Control is running on computer $env:COMPUTERNAME. From the client's claude.ai project, start a thread on $env:COMPUTERNAME in $WorkDir" 'Green'
-            $msg = "Claude פועל ברקע, בלי חלון.`n`nשם המחשב: $env:COMPUTERNAME`n`nבפרויקט של הלקוח ב-claude.ai כתוב:`nתפתח thread על $env:COMPUTERNAME בתיקייה $WorkDir ותריץ hostname$tail"
+            Say "Remote Control is running on computer $env:COMPUTERNAME. Work from the client's claude.ai project." 'Green'
+            $msg = "Claude פועל ברקע, בלי חלון.`n`nשם המחשב: $env:COMPUTERNAME`n`nפתח את הפרויקט של הלקוח ב-claude.ai וכתוב מה צריך לתקן.$tail"
         } else {
             Say "Remote Control is running on computer $env:COMPUTERNAME. In claude.ai/code or the Claude app, open the session: $SessionName" 'Green'
             $msg = "Claude פועל ברקע, בלי חלון.`n`nשם המחשב: $env:COMPUTERNAME`n`nפתח את claude.ai/code או את אפליקציית Claude, ובחר את הסשן:`n$SessionName$tail"

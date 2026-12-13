@@ -24,7 +24,13 @@
 
 - setup שואל את שם הלקוח, אם לענות בעברית, ואם יש ללקוח פרויקט ב-claude.ai. הרצה חוזרת של `setup.cmd` מציגה או מסתירה את החלון.
   - בלי פרויקט: נפתח סשן בשם "<שם> - dd.MM.yyyy", ועובדים בו מ-claude.ai/code.
-  - עם פרויקט: לא נפתח סשן (`--no-create-session-in-dir`). בפרויקט כותבים "תפתח thread על <שם המחשב> בתיקייה C:\ClaudeSupport\work ותריץ hostname". את שם המחשב מציג החלון בסוף ההתקנה. כדאי לרשום אותו בהוראות של הפרויקט.
+  - עם פרויקט: לא נפתח סשן (`--no-create-session-in-dir`). בפרויקט כותבים מה צריך לתקן.
+- פרויקט ללקוח חדש: יוצרים אותו ב-claude.ai/code ומדביקים בהוראות שלו את הטקסט הזה, אותו טקסט לכל הלקוחות:
+
+  ```
+  All work for this client runs on the computer that has the folder C:\ClaudeSupport\work (connected through Remote Control). Open every thread there, never in the cloud or on another computer. First check with hostname that the folder exists on that computer.
+  Keep a section "Client notes" at the end of these instructions: after each piece of work, add what was done, what is left, and anything worth knowing next time.
+  ```
 - Remote Control רץ במצב שרת (`--spawn same-dir --capacity 3`), עם `remote-settings.json` שמעביר לכל סשן שהוא פותח את כללי הבידוד ואת החסימות.
 - **פרויקט לכל לקוח ב-claude.ai:** ההערות על הלקוח נשמרות בתיאור או בהוראות של הפרויקט, ולא במחשב שלו. thread שנפתח מהפרויקט רץ במחשב של הלקוח דרך Remote Control, ומקבל את תיאור הפרויקט.
 - thread מפרויקט רץ ב-auto mode. את זה קובע claude.ai, לא הערכה. פקודות מחיקה נפוצות (`Remove-Item` וקיצוריו, `del`, `rd`, `cmd /c del`) תמיד עוצרות לאישור, גם ב-auto mode. ה-thread עצמו לא רואה את חלון האישור, ולכן לא לסמוך על הדיווח שלו בשאלה אם נעצר.
