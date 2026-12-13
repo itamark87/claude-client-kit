@@ -107,12 +107,27 @@ function Invoke-Step([string]$Description, [scriptblock]$Action) {
 }
 
 function Show-Dialog([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information') {
-    # Right-to-left message box, kept on top of the console window.
+    # Right-to-left message box, on top of every window and with keyboard focus.
     Add-Type -AssemblyName System.Windows.Forms
-    $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+    # Windows keeps focus on the window the user last used (for example the browser), so a plain
+    # message box can open behind it or without focus, and Enter goes elsewhere. An invisible
+    # owner window, brought to the front after a tap of Alt (which lifts that lock), fixes it.
+    if (-not ('CS.Fg' -as [type])) {
+        Add-Type -Namespace CS -Name Fg -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+'@
+    }
+    $owner = New-Object System.Windows.Forms.Form -Property @{
+        TopMost = $true; ShowInTaskbar = $false; FormBorderStyle = 'None'; StartPosition = 'Manual'; Opacity = 0
+        Location = New-Object System.Drawing.Point(-32000, -32000); Size = New-Object System.Drawing.Size(1, 1)
+    }
     $opts  = [System.Windows.Forms.MessageBoxOptions]::RtlReading -bor
              [System.Windows.Forms.MessageBoxOptions]::RightAlign
     try {
+        $owner.Show()
+        [CS.Fg]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [CS.Fg]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+        [CS.Fg]::SetForegroundWindow($owner.Handle) | Out-Null
         return [System.Windows.Forms.MessageBox]::Show($owner, $Text, 'Claude Support', $Buttons, $Icon,
             [System.Windows.Forms.MessageBoxDefaultButton]::Button2, $opts)
     } finally { $owner.Dispose() }
