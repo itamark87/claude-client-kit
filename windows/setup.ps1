@@ -50,10 +50,12 @@ $RcLauncher   = Join-Path $SupportRoot 'claude-remote.cmd'
 $RcPidFile    = Join-Path $SupportRoot 'remote.pid'
 $RcSettings   = Join-Path $SupportRoot 'remote-settings.json'
 $DownloadDir  = Join-Path $SupportRoot 'downloads'
-# RustDesk, for remote access after the first (AnyDesk) connection. Pinned version and
-# SHA-256 from the GitHub release, so only this exact file is ever installed.
-$RustDeskUrl    = 'https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-x86_64.msi'
-$RustDeskSha256 = '27f6bfb48a93d524860dd7f4a79e349be14b6dc71295746cf132a060ba4869c8'
+# RustDesk, for remote access after the first (AnyDesk) connection. The newest release is
+# taken from GitHub together with the SHA-256 GitHub records for the file, and the download
+# must match it. If GitHub's API can't be read, this known version is used instead.
+$RustDeskApi            = 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest'
+$RustDeskFallbackUrl    = 'https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.msi'
+$RustDeskFallbackSha256 = 'ce62a2b8a9071c295eb7a8661854005caeca502a27d99fee377ebc5e775efa8b'
 $RustDeskExe    = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
 $BrowserShim  = Join-Path $SupportRoot 'open-inprivate.cmd'
 $ClaudeExe    = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
@@ -355,6 +357,35 @@ if ($freeMB -lt $MinFreeMBForInstall -and -not $isRerun) {
     exit 1
 }
 
+# Internet check. Everything later downloads with Windows' own connection (not the
+# browser's), so check that first. Seen on a real PC: broken IPv6 on its Wi-Fi reset every
+# connection to claude.ai and github.io, while Chrome worked (it falls back to IPv4).
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+function Test-Https([string]$Url) {
+    # Any HTTP answer, even an error page, means the connection itself works.
+    try { Invoke-WebRequest -Uri $Url -UseBasicParsing -Method Head -TimeoutSec 20 | Out-Null; return $true }
+    catch { return [bool]$_.Exception.Response }
+}
+$needHosts = @('claude.ai', 'downloads.claude.ai', 'api.anthropic.com', 'platform.claude.com', 'github.com')
+$blocked = @($needHosts | Where-Object { -not (Test-Https "https://$_") })
+if ($blocked) {
+    Say ("Cannot reach: " + ($blocked -join ', ')) 'Red' 'ERROR'
+    # Does the same site answer over IPv4 only? Then this computer's IPv6 is broken.
+    # (--ssl-no-revoke only for this test: the revocation check also failed over the broken IPv6.)
+    & curl.exe -4 -s -o NUL --ssl-no-revoke --max-time 20 "https://$($blocked[0])" 2>$null
+    $ipv4Works = ($LASTEXITCODE -eq 0)
+    if ($ipv4Works) {
+        Say 'Over IPv4 it works, so IPv6 on this computer is broken.' 'Yellow'
+        $msg = "החיבור לאינטרנט במחשב הזה לא עובד עם IPv6, ולכן ההתקנה לא יכולה להוריד את Claude.`n(הדפדפן עובד, כי הוא עוקף את זה לבד.)`n`n" +
+               "הפתרון: לכבות IPv6 בחיבור הרשת:`n1. Win+R, להקליד ncpa.cpl, ו-Enter.`n2. לחיצה ימנית על החיבור הפעיל (Wi-Fi או Ethernet), ואז Properties.`n3. להוריד את הסימון מ-Internet Protocol Version 6, ו-OK.`n`nאחר כך להפעיל שוב את ההתקנה."
+    } else {
+        $msg = "אין חיבור מהמחשב הזה לאתרים ש-Claude צריך:`n" + ($blocked -join "`n") + "`n`n" +
+               "אולי אין אינטרנט, או שיש סינון אינטרנט (בראוטר, אצל ספק האינטרנט, או תוכנת סינון). בלי גישה לאתרים האלה Claude לא יעבוד במחשב הזה."
+    }
+    if (-not $DryRun) { Show-Dialog $msg 'OK' 'Error' | Out-Null }
+    exit 1
+}
+
 # 2. Folders ---------------------------------------------------------------
 foreach ($dir in @($SupportRoot, $ConfigDir, $WorkDir)) {
     if (-not (Test-Path $dir)) {
@@ -472,30 +503,59 @@ if ($SkipRestorePoint) {
 
 # 4b. RustDesk (optional, stays installed for later visits) ----------------
 # Only the downloaded installer is temporary (in C:\ClaudeSupport\downloads, deleted by cleanup).
-if (Test-Path -LiteralPath $RustDeskExe) {
-    Say 'RustDesk is already installed.'
-} elseif ($Local -or $state.rustDesk -eq 'declined') {
-    # Not asked: local visit, or declined earlier in this visit.
+function Get-RustDeskRelease {
+    try {
+        $rel = Invoke-RestMethod -Uri $RustDeskApi -UseBasicParsing -Headers @{ 'User-Agent' = 'claude-client-kit' } -TimeoutSec 30
+        $a = @($rel.assets | Where-Object { $_.name -match '^rustdesk-[\d.]+-x86_64\.msi$' })[0]
+        if ($a -and $a.digest -match '^sha256:([0-9a-f]{64})$') {
+            return [pscustomobject]@{ Version = [version]($rel.tag_name.TrimStart('v')); Url = $a.browser_download_url; Sha256 = $Matches[1] }
+        }
+        Write-Log 'RustDesk: no x86_64 MSI with a checksum in the latest release; using the known version.'
+    } catch { Write-Log "RustDesk: could not read the latest release ($($_.Exception.Message)); using the known version." }
+    return [pscustomobject]@{ Version = [version]([regex]::Match($RustDeskFallbackUrl, '(\d+\.\d+\.\d+)').Value); Url = $RustDeskFallbackUrl; Sha256 = $RustDeskFallbackSha256 }
+}
+function Install-RustDesk($rel) {
+    $msi = Join-Path $DownloadDir ([IO.Path]::GetFileName($rel.Url))
+    Say "Downloading RustDesk $($rel.Version)..." 'White'
+    New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri $rel.Url -OutFile $msi -UseBasicParsing
+    $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
+    if ($hash -ne $rel.Sha256) {
+        Remove-Item -LiteralPath $msi -Force
+        throw "The downloaded file does not match the checksum GitHub lists for it ($hash). Not installing it."
+    }
+    Say 'Installing RustDesk. Windows will ask for admin approval...' 'White'
+    $p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart')
+    if ($p.ExitCode -notin 0, 3010) { throw "msiexec exit code $($p.ExitCode)" }
+}
+if ($Local -or $state.rustDesk -in 'declined', 'installed', 'updated', 'current') {
+    # Not asked: local visit, or already handled in this visit.
+    if (Test-Path -LiteralPath $RustDeskExe) { Say 'RustDesk is installed.' }
 } elseif ($DryRun) {
-    Write-Host "[DryRun] would offer to install RustDesk from $RustDeskUrl" -ForegroundColor Cyan
+    Write-Host "[DryRun] would install or update RustDesk to the newest release (from $RustDeskApi)" -ForegroundColor Cyan
+} elseif (Test-Path -LiteralPath $RustDeskExe) {
+    # Already installed (from an earlier visit): offer the newest version if it's older.
+    $rel = Get-RustDeskRelease
+    $have = $null
+    try { $have = [version]((Get-Item -LiteralPath $RustDeskExe).VersionInfo.ProductVersion -replace '[^\d.].*$', '') } catch { }
+    if ($have -and $have -ge $rel.Version) {
+        Say "RustDesk $have is installed and up to date."
+        $state.rustDesk = 'current'; Save-State
+    } elseif (Confirm-Dialog "RustDesk $(if ($have) { $have } else { '' }) מותקן. יש גרסה חדשה יותר: $($rel.Version).`n`nלעדכן? Windows יבקש אישור מנהל.") {
+        try {
+            Install-RustDesk $rel
+            $state.rustDesk = 'updated'; Save-State
+            Say "RustDesk updated to $($rel.Version)." 'Green'
+        } catch { Say "RustDesk was not updated: $($_.Exception.Message)" 'Yellow' 'WARN' }
+    } else {
+        $state.rustDesk = 'declined'; Save-State
+    }
 } elseif (-not (Confirm-Dialog "להתקין RustDesk לגישה מרחוק?`n`nהתוכנה תישאר במחשב גם אחרי הביקור, כדי שאפשר יהיה להתחבר בפעם הבאה. בלי סיסמה קבועה: בכל חיבור צריך את האישור של בעל המחשב.`n`nWindows יבקש אישור מנהל.")) {
     $state.rustDesk = 'declined'; Save-State
 } else {
-    $msi = Join-Path $DownloadDir ([IO.Path]::GetFileName($RustDeskUrl))
     try {
-        Say 'Downloading RustDesk...' 'White'
-        New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $RustDeskUrl -OutFile $msi -UseBasicParsing
-        $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
-        if ($hash -ne $RustDeskSha256) {
-            Remove-Item -LiteralPath $msi -Force
-            throw "The downloaded file does not match the expected checksum ($hash). Not installing it."
-        }
-        Say 'Installing RustDesk. Windows will ask for admin approval...' 'White'
-        $p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart')
-        if ($p.ExitCode -ne 0) { throw "msiexec exit code $($p.ExitCode)" }
+        Install-RustDesk (Get-RustDeskRelease)
         $state.rustDesk = 'installed'; Save-State
         Say 'RustDesk installed. Opening it, so its ID can be read.' 'Green'
         if (Test-Path -LiteralPath $RustDeskExe) { Start-Process $RustDeskExe }
