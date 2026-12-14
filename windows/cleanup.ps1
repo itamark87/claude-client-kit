@@ -14,7 +14,9 @@
       6. Deletes the launcher downloaded from itamarkeren.co.il/k: only ClaudeSupport.cmd
          (or "ClaudeSupport (2).cmd" and so on) in the Downloads folder, and only if it is
          our launcher (its text names claude-client-kit).
-      7. Verifies every path, then deletes C:\ClaudeSupport.
+      7. Deletes the desktop folder "Claude Support" that setup made (state.json): only its two
+         shortcuts, then the folder if it is empty.
+      8. Verifies every path, then deletes C:\ClaudeSupport.
     Safe to run twice. Without state.json it touches nothing outside C:\ClaudeSupport.
 
 .PARAMETER DryRun
@@ -296,6 +298,21 @@ if (Test-Path -LiteralPath $downloadsDir) {
 }
 foreach ($l in $launchers) { Invoke-Step "Delete the downloaded launcher $($l.FullName)" { Remove-Item -LiteralPath $l.FullName -Force } }
 
+# 6c. Desktop shortcut folder made by setup (only if state.json says setup made it) --
+# Names must match $shortcuts in setup.ps1. Anything else put in the folder is kept.
+$ShortcutFiles = @('הצג או הסתר את Claude.lnk', 'ניקוי בסוף הביקור.lnk')
+$scDir = $null
+if ($state -and $state.PSObject.Properties['shortcutDir'] -and $state.shortcutDir) {
+    $scDir = [string]$state.shortcutDir
+    foreach ($n in $ShortcutFiles) {
+        $p = Join-Path $scDir $n
+        if (Test-Path -LiteralPath $p) { Invoke-Step "Delete shortcut $p" { Remove-Item -LiteralPath $p -Force } }
+    }
+    if ((Test-Path -LiteralPath $scDir) -and -not (Get-ChildItem -LiteralPath $scDir -Force)) {
+        Invoke-Step "Delete the empty folder $scDir" { Remove-Item -LiteralPath $scDir -Force }
+    }
+}
+
 # 7. Verification ---------------------------------------------------------
 Write-Host ''
 Say $(if ($DryRun) { '=== Check: current state (DryRun deleted nothing) ===' } else { '=== Check ===' }) 'White'
@@ -321,6 +338,15 @@ foreach ($p in $OwnedPaths + $ParentDirs) {
 foreach ($t in $OwnTempDirs) { Add-Check (-not (Test-Path -LiteralPath $t)) "Removed: $t" }
 foreach ($v in $newVersionDirs) { Add-Check (-not (Test-Path -LiteralPath $v)) "Removed: $v" }
 foreach ($l in $launchers) { Add-Check (-not (Test-Path -LiteralPath $l.FullName)) "Removed: $($l.FullName)" }
+if ($scDir) {
+    if ((Test-Path -LiteralPath $scDir) -and (Get-ChildItem -LiteralPath $scDir -Force | Where-Object { $ShortcutFiles -notcontains $_.Name })) {
+        $results.Add("ℹ️ Kept: $scDir (has other files in it)")
+        Say "[KEPT] $scDir (has other files in it)"
+        foreach ($n in $ShortcutFiles) { Add-Check (-not (Test-Path -LiteralPath (Join-Path $scDir $n))) "Removed: $(Join-Path $scDir $n)" }
+    } else {
+        Add-Check (-not (Test-Path -LiteralPath $scDir)) "Removed: $scDir"
+    }
+}
 if ($state -and -not $state.preexisting.claude) {
     # Process PATH plus a fresh read of the registry PATH (the process copy may be stale).
     $env:PATH = '{0};{1};{2}' -f $env:PATH, [Environment]::GetEnvironmentVariable('PATH', 'Machine'),

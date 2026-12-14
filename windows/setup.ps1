@@ -430,7 +430,7 @@ Say ('Before this visit: Git={0}  Node={1}  Claude={2}' -f $state.preexisting.gi
 function Save-State { if (-not $DryRun) { $state | ConvertTo-Json -Depth 5 | Set-Content -Path $StateFile -Encoding UTF8 } }
 
 # Client name and reply language, asked once per visit (a rerun reuses them).
-foreach ($k in @('clientName', 'language', 'useProject', 'rustDesk')) {
+foreach ($k in @('clientName', 'language', 'useProject', 'rustDesk', 'shortcutDir')) {
     if (-not $state.PSObject.Properties[$k]) { $state | Add-Member -NotePropertyName $k -NotePropertyValue $null }
 }
 if ($Local) {
@@ -815,6 +815,39 @@ Say 'Do not use --dangerously-skip-permissions. Approve each command separately.
 Say "At the end of the visit: run $(Join-Path $PSScriptRoot 'cleanup.cmd')" 'White'
 Say 'To open Claude Code again: run setup.cmd again, or C:\ClaudeSupport\claude-support.cmd' 'Gray'
 
+# Desktop folder "Claude Support" with shortcuts to setup.cmd and cleanup.cmd, so they are easy
+# to find (also over AnyDesk). Made only if no folder of that name exists; state.json records
+# it, and cleanup deletes exactly these two shortcuts and then the folder if it is empty.
+# The shortcut names must match $ShortcutFiles in cleanup.ps1.
+$shortcuts = [ordered]@{ 'הצג או הסתר את Claude.lnk' = 'setup.cmd'; 'ניקוי בסוף הביקור.lnk' = 'cleanup.cmd' }
+$scDir = $state.shortcutDir
+if (-not $scDir) {
+    $candidate = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Claude Support'
+    if (Test-Path -LiteralPath $candidate) {
+        Say "A folder $candidate already exists, so no shortcut folder is made." 'Yellow' 'WARN'
+    } elseif (-not $DryRun) {
+        try {
+            New-Item -ItemType Directory -Path $candidate -ErrorAction Stop | Out-Null
+            $state.shortcutDir = $candidate; Save-State; $scDir = $candidate
+        } catch { Say "Could not make the shortcut folder: $($_.Exception.Message)" 'Yellow' 'WARN' }
+    }
+}
+if ($scDir -and (Test-Path -LiteralPath $scDir)) {
+    Invoke-Step "Shortcuts to setup.cmd and cleanup.cmd in $scDir" {
+        $wsh = New-Object -ComObject WScript.Shell
+        foreach ($name in $shortcuts.Keys) {
+            # WScript.Shell can't save a shortcut with a Hebrew name, so save it under an
+            # English name and rename it.
+            $tmp = Join-Path $scDir ('cs-' + $shortcuts[$name] + '.lnk')
+            $lnk = $wsh.CreateShortcut($tmp)
+            $lnk.TargetPath = Join-Path $PSScriptRoot $shortcuts[$name]
+            $lnk.WorkingDirectory = $PSScriptRoot
+            $lnk.Save()
+            Move-Item -LiteralPath $tmp -Destination (Join-Path $scDir $name) -Force
+        }
+    }
+}
+
 if (-not $Local) {
     # Remote Control in a hidden classic console (conhost, not Windows Terminal, so the one
     # window can be hidden and shown again). Running setup.cmd again shows or hides it.
@@ -840,7 +873,8 @@ if (-not $Local) {
         Start-Sleep -Seconds 8
         if ($con.HasExited) { throw 'Remote Control stopped right after starting. Run setup.cmd -Local to see why.' }
         # Full paths, each on its own line, so they can be pasted into Win+R (also over AnyDesk).
-        $tail = "`n`nכדי להציג או להסתיר את החלון, הפעל שוב:`n$(Join-Path $PSScriptRoot 'setup.cmd')`n`nבסוף הביקור, הפעל (Win+R):`n$(Join-Path $PSScriptRoot 'cleanup.cmd')"
+        $tail = $(if ($scDir) { "`n`nבשולחן העבודה יש תיקייה Claude Support עם קיצורי דרך לשני הקבצים האלה. הניקוי מוחק אותה." } else { '' })
+        $tail = "$tail`n`nכדי להציג או להסתיר את החלון, הפעל שוב:`n$(Join-Path $PSScriptRoot 'setup.cmd')`n`nבסוף הביקור, הפעל (Win+R):`n$(Join-Path $PSScriptRoot 'cleanup.cmd')"
         if ($state.useProject -eq 'yes') {
             Say "Remote Control is running on computer $env:COMPUTERNAME. Work from the client's claude.ai project." 'Green'
             $msg = "Claude פועל ברקע, בלי חלון.`n`nשם המחשב: $env:COMPUTERNAME`n`nפתח את הפרויקט של הלקוח ב-claude.ai וכתוב מה צריך לתקן.$tail"
