@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 # Downloads the latest client kit into C:\ClaudeSupport\kit and runs its setup.
 # Paste in the client's Run dialog (right-click Start > Run):
-#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/itamark87/claude-client-kit/main/install.ps1 | iex"
+#   powershell irm itamark87.github.io/claude-client-kit/k|iex
+# (k is a copy of this file that GitHub Pages serves; publish-kit.sh keeps it current.)
 # cleanup.cmd later deletes C:\ClaudeSupport, including this kit.
 
 $ErrorActionPreference = 'Stop'

@@ -10,7 +10,7 @@
 | סיום | לחיצה כפולה על `windows\cleanup.cmd` | `bash mac/cleanup.sh` |
 | ניסיון בלי שינויים | `setup.cmd -DryRun`, `cleanup.cmd -DryRun` | `--dry-run` |
 | פתיחה מחדש באמצע | `setup.cmd` שוב (מדלג על מה שכבר נעשה) או `C:\ClaudeSupport\claude-support.cmd` | `~/ClaudeSupport/claude-support.sh` |
-| התקנה בלי USB | בחלון "הפעלה" (Win+R): `powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/itamark87/claude-client-kit/main/install.ps1 \| iex"` | |
+| התקנה בלי USB | בחלון "הפעלה" (Win+R): `powershell irm itamark87.github.io/claude-client-kit/k\|iex` | |
 
 אפשרות: `setup.cmd -LoginEmail you@example.com` (או `--email=` במק) ממלא מראש את האימייל בדף ההתחברות.
 
