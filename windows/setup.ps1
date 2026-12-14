@@ -812,7 +812,7 @@ Write-Host ''
 Say '=== Ready ===' 'Green'
 Say "Claude Code works in $WorkDir. All its data is kept in $ConfigDir." 'White'
 Say 'Do not use --dangerously-skip-permissions. Approve each command separately.' 'Yellow'
-Say 'At the end of the visit: double-click cleanup.cmd.' 'White'
+Say "At the end of the visit: run $(Join-Path $PSScriptRoot 'cleanup.cmd')" 'White'
 Say 'To open Claude Code again: run setup.cmd again, or C:\ClaudeSupport\claude-support.cmd' 'Gray'
 
 if (-not $Local) {
@@ -839,7 +839,8 @@ if (-not $Local) {
         Set-Content -LiteralPath $RcPidFile -Value $con.Id -Encoding ASCII
         Start-Sleep -Seconds 8
         if ($con.HasExited) { throw 'Remote Control stopped right after starting. Run setup.cmd -Local to see why.' }
-        $tail = "`n`nכדי להציג או להסתיר את החלון: הפעל שוב את setup.cmd.`nבסוף הביקור: cleanup.cmd."
+        # Full paths, each on its own line, so they can be pasted into Win+R (also over AnyDesk).
+        $tail = "`n`nכדי להציג או להסתיר את החלון, הפעל שוב:`n$(Join-Path $PSScriptRoot 'setup.cmd')`n`nבסוף הביקור, הפעל (Win+R):`n$(Join-Path $PSScriptRoot 'cleanup.cmd')"
         if ($state.useProject -eq 'yes') {
             Say "Remote Control is running on computer $env:COMPUTERNAME. Work from the client's claude.ai project." 'Green'
             $msg = "Claude פועל ברקע, בלי חלון.`n`nשם המחשב: $env:COMPUTERNAME`n`nפתח את הפרויקט של הלקוח ב-claude.ai וכתוב מה צריך לתקן.$tail"

@@ -11,7 +11,10 @@
       4. Deletes only the fixed paths listed below, and only those that did not
          exist before the visit. Parent folders go only if we created them and they are empty.
       5. Removes Claude entries from the user PATH / Credential Manager only if they are new.
-      6. Verifies every path, then deletes C:\ClaudeSupport.
+      6. Deletes the launcher downloaded from itamarkeren.co.il/k: only ClaudeSupport.cmd
+         (or "ClaudeSupport (2).cmd" and so on) in the Downloads folder, and only if it is
+         our launcher (its text names claude-client-kit).
+      7. Verifies every path, then deletes C:\ClaudeSupport.
     Safe to run twice. Without state.json it touches nothing outside C:\ClaudeSupport.
 
 .PARAMETER DryRun
@@ -276,6 +279,23 @@ if ($state) {
     }
 }
 
+# 6b. The launcher downloaded from itamarkeren.co.il/k --------------------
+# Only ClaudeSupport.cmd and the browser's numbered copies of it ("ClaudeSupport (2).cmd"),
+# only in the Downloads folder, and only if the file is our launcher. Nothing else there.
+$downloadsDir = $null
+try {
+    $v = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop).'{374DE290-123F-4565-9164-39C4925E467B}'
+    if ($v) { $downloadsDir = [Environment]::ExpandEnvironmentVariables($v) }
+} catch { }
+if (-not $downloadsDir) { $downloadsDir = Join-Path $env:USERPROFILE 'Downloads' }
+$launchers = @()
+if (Test-Path -LiteralPath $downloadsDir) {
+    $launchers = @(Get-ChildItem -LiteralPath $downloadsDir -File -Filter 'ClaudeSupport*.cmd' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^ClaudeSupport( ?\(\d+\))?\.cmd$' -and $_.Length -lt 20KB -and
+                       (Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue) -match 'claude-client-kit' })
+}
+foreach ($l in $launchers) { Invoke-Step "Delete the downloaded launcher $($l.FullName)" { Remove-Item -LiteralPath $l.FullName -Force } }
+
 # 7. Verification ---------------------------------------------------------
 Write-Host ''
 Say $(if ($DryRun) { '=== Check: current state (DryRun deleted nothing) ===' } else { '=== Check ===' }) 'White'
@@ -300,6 +320,7 @@ foreach ($p in $OwnedPaths + $ParentDirs) {
 }
 foreach ($t in $OwnTempDirs) { Add-Check (-not (Test-Path -LiteralPath $t)) "Removed: $t" }
 foreach ($v in $newVersionDirs) { Add-Check (-not (Test-Path -LiteralPath $v)) "Removed: $v" }
+foreach ($l in $launchers) { Add-Check (-not (Test-Path -LiteralPath $l.FullName)) "Removed: $($l.FullName)" }
 if ($state -and -not $state.preexisting.claude) {
     # Process PATH plus a fresh read of the registry PATH (the process copy may be stale).
     $env:PATH = '{0};{1};{2}' -f $env:PATH, [Environment]::GetEnvironmentVariable('PATH', 'Machine'),
