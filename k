@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 # Downloads the latest client kit into C:\ClaudeSupport\kit and runs its setup.
 # Paste in the client's Run dialog (right-click Start > Run):
-#   powershell irm itamark87.github.io/claude-client-kit/k|iex
+#   powershell iex(curl.exe -sL itamark87.github.io/claude-client-kit/k|out-string)
+# (curl.exe, not irm: on older Windows 10, irm offers only TLS 1.0, which GitHub refuses.)
 # (k is a copy of this file that GitHub Pages serves; publish-kit.sh keeps it current.)
 # cleanup.cmd later deletes C:\ClaudeSupport, including this kit.
 
