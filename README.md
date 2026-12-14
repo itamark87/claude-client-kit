@@ -10,7 +10,8 @@
 | סיום | לחיצה כפולה על `windows\cleanup.cmd` | `bash mac/cleanup.sh` |
 | ניסיון בלי שינויים | `setup.cmd -DryRun`, `cleanup.cmd -DryRun` | `--dry-run` |
 | פתיחה מחדש באמצע | `setup.cmd` שוב (מדלג על מה שכבר נעשה) או `C:\ClaudeSupport\claude-support.cmd` | `~/ClaudeSupport/claude-support.sh` |
-| התקנה בלי USB | בחלון "הפעלה" (Win+R): `powershell iex(curl.exe -sL itamark87.github.io/claude-client-kit/k\|out-string)`. לא בחלון PowerShell פתוח: שם השורה מתפרשת אחרת. `curl.exe` ולא `irm`, כי ב-Windows 10 ישן `irm` נכשל בחיבור ל-GitHub (TLS 1.0) | |
+| התקנה בלי USB (מומלץ) | בדפדפן במחשב של הלקוח: `digital-workshops.vercel.app/k`. יורד `ClaudeSupport.cmd` (עותק של `install-latest.cmd`, באתר: `landing-page/public/`). פותחים אותו; אם Windows מזהיר: "מידע נוסף" ← "הפעל בכל זאת". כששמים גרסה חדשה של `install-latest.cmd`, להעתיק גם לאתר | |
+| התקנה בלי USB, בלי הורדה | בחלון "הפעלה" (Win+R): `powershell iex(curl.exe -sL itamark87.github.io/claude-client-kit/k\|out-string)`. לא בחלון PowerShell פתוח: שם השורה מתפרשת אחרת. `curl.exe` ולא `irm`, כי ב-Windows 10 ישן `irm` נכשל בחיבור ל-GitHub (TLS 1.0) | |
 
 אפשרות: `setup.cmd -LoginEmail you@example.com` (או `--email=` במק) ממלא מראש את האימייל בדף ההתחברות.
 
