@@ -1,6 +1,18 @@
 # ערכת Claude Code לביקורי תמיכה
 
-ערכה שמתקינה Claude Code זמנית על מחשב של לקוח, מחברת אותו לחשבון שלי, ומוחקת הכל בסוף.
+סקריפט אחד, בכתובת אחת, לכל מה שמתקינים במחשב של לקוח: `itamarkeren.co.il/k`. כשהוא נפתח מופיע חלון "מה להתקין?", ומסמנים:
+
+| | מה מותקן | אחרי הביקור |
+|---|---|---|
+| סיוע עם Claude | Claude Code זמני, מחובר לחשבון שלי | נמחק בניקוי |
+| RustDesk | הגרסה האחרונה מ-GitHub | נשאר |
+| תוכנת התמיכה של איתמר | הגרסה האחרונה שפורסמה מ-`support-hub` | נשארת |
+
+- תוכנה שכבר מותקנת: מופיעה הגרסה שלה, וסימון מעדכן אותה אם יש חדשה יותר.
+- כשמסמנים רק תוכנות בלי Claude, אין שאלות על הלקוח, אין נקודת שחזור ואין צורך בניקוי: הסקריפט מוחק אחריו את מה שהוריד. בתיקיית ההורדות נשאר רק הקובץ `ClaudeSupport.cmd`.
+- המתקין של תוכנת התמיכה נפתח עם המסכים שלו, כי הוא שואל אם להפעיל אותה עם Windows.
+- קובץ ההתקנה של תוכנת התמיכה יושב ב-releases של `claude-client-kit`, כי `support-hub` פרטי. מפרסמים גרסה בהעלאת `version` ב-`package.json` של `support-hub` ומיזוג ל-`main`.
+- במק אין תפריט: `mac/setup.sh` מתקין רק את Claude.
 
 ## שימוש
 
@@ -11,9 +23,9 @@
 | ניסיון בלי שינויים | `setup.cmd -DryRun`, `cleanup.cmd -DryRun` | `--dry-run` |
 | פתיחה מחדש באמצע | `setup.cmd` שוב (מדלג על מה שכבר נעשה) או `C:\ClaudeSupport\claude-support.cmd` | `~/ClaudeSupport/claude-support.sh` |
 | התקנה בלי USB (מומלץ) | בדפדפן במחשב של הלקוח: `itamarkeren.co.il/k`. יורד `ClaudeSupport.cmd` (עותק של `install-latest.cmd`, באתר: `website-playbook/site/public/k`, ענף `main`). פותחים אותו; אם Windows מזהיר: "מידע נוסף" ← "הפעל בכל זאת". כששמים גרסה חדשה של `install-latest.cmd`, להעתיק גם לאתר | |
-| התקנה בלי USB, בלי הורדה | בחלון "הפעלה" (Win+R): `powershell iex(curl.exe -sL itamark87.github.io/claude-client-kit/k\|out-string)`. לא בחלון PowerShell פתוח: שם השורה מתפרשת אחרת. `curl.exe` ולא `irm`, כי ב-Windows 10 ישן `irm` נכשל בחיבור ל-GitHub (TLS 1.0) | |
+| גיבוי, אם הכתובת חסומה או שאי אפשר להוריד קובץ. אותו סקריפט ואותו תפריט | בחלון "הפעלה" (Win+R): `powershell iex(curl.exe -sL itamark87.github.io/claude-client-kit/k\|out-string)`. לא בחלון PowerShell פתוח: שם השורה מתפרשת אחרת. `curl.exe` ולא `irm`, כי ב-Windows 10 ישן `irm` נכשל בחיבור ל-GitHub (TLS 1.0) | |
 
-אפשרות: `setup.cmd -LoginEmail you@example.com` (או `--email=` במק) ממלא מראש את האימייל בדף ההתחברות.
+אפשרות: `setup.cmd -LoginEmail you@example.com` (או `--email=` במק) ממלא מראש את האימייל בדף ההתחברות. `setup.cmd -Apps RustDesk,SupportHub` מתקין בלי להציג את התפריט.
 
 עדיף להריץ מ-USB. אם הערכה הועתקה לדיסק של הלקוח, צריך למחוק אותה ידנית בסוף. ההתקנה בשורה אחת מורידה את הערכה ל-`C:\ClaudeSupport\kit`, ו-cleanup מוחק אותה.
 
@@ -23,7 +35,7 @@
 
 הלקוח לא רואה את השיחה. אני מנהל אותה מ-claude.ai/code או מאפליקציית Claude, ובמחשב של הלקוח רץ רק Remote Control, בחלון מוסתר. `setup.cmd -Local` מחזיר את המצב הישן, שבו השיחה רצה בחלון על המסך.
 
-- setup שואל את שם הלקוח, אם לענות בעברית, ואם יש ללקוח פרויקט ב-claude.ai. הרצה חוזרת של `setup.cmd` מציגה או מסתירה את החלון.
+- setup שואל את שם הלקוח, אם לענות בעברית, ואם יש ללקוח פרויקט ב-claude.ai. הרצה חוזרת של `setup.cmd` מציגה או מסתירה את החלון. כדי לקבל את התפריט כש-Claude כבר פועל, פותחים שוב את הקובץ מ-`itamarkeren.co.il/k`, או מריצים `setup.cmd -Menu`.
   - בלי פרויקט: נפתח סשן בשם "<שם> - dd.MM.yyyy", ועובדים בו מ-claude.ai/code.
   - עם פרויקט: לא נפתח סשן (`--no-create-session-in-dir`). בפרויקט כותבים מה צריך לתקן.
 - פרויקט ללקוח חדש: יוצרים אותו ב-claude.ai/code ומדביקים בהוראות שלו את הטקסט הזה, אותו טקסט לכל הלקוחות:
@@ -37,7 +49,7 @@
 - thread מפרויקט רץ ב-auto mode. את זה קובע claude.ai, לא הערכה. פקודות מחיקה נפוצות (`Remove-Item` וקיצוריו, `del`, `rd`, `cmd /c del`) תמיד עוצרות לאישור, גם ב-auto mode. ה-thread עצמו לא רואה את חלון האישור, ולכן לא לסמוך על הדיווח שלו בשאלה אם נעצר.
 - **בתיבת האישור של התיקייה לא כתוב שם המחשב.** אם Remote Control אצל הלקוח לא מחובר, ה-thread יכול לרוץ על המחשב שלי. לאשר רק כשהתיקייה היא `C:\ClaudeSupport\work`, ותמיד "Allow once".
 - Remote Control לא עובד עם `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, ודוחה threads מפרויקט כשמוגדר `DISABLE_TELEMETRY` או `DO_NOT_TRACK`. לכן כבוי רק `DISABLE_ERROR_REPORTING`.
-- RustDesk מותקן בביקור הראשון ונשאר, לגישה מרחוק בביקורים הבאים. cleanup מוחק רק את קובץ ההתקנה שלו.
+- RustDesk (אם סומן בתפריט) נשאר, לגישה מרחוק בביקורים הבאים. cleanup מוחק רק את קובץ ההתקנה שלו.
 
 ### מה setup עושה
 1. **Windows:** נקודת שחזור, בתהליך נפרד עם אישור UAC אחד. אם הגנת המערכת כבויה, הסקריפט שואל אם להפעיל אותה. אם כבר נוצרה נקודה ב-24 השעות האחרונות, הוא מציג אזהרה עם תאריך הנקודה הקיימת. **Mac:** אזהרה והמלצה לגבות ידנית.

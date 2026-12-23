@@ -1,10 +1,12 @@
 #Requires -Version 5.1
-# Downloads the latest client kit into C:\ClaudeSupport\kit and runs its setup.
+# Downloads the latest client kit into C:\ClaudeSupport\kit and runs its setup, which asks what
+# to install: Claude, RustDesk, Support Hub.
 # Paste in the client's Run dialog (right-click Start > Run):
 #   powershell iex(curl.exe -sL itamark87.github.io/claude-client-kit/k|out-string)
 # (curl.exe, not irm: on older Windows 10, irm offers only TLS 1.0, which GitHub refuses.)
 # (k is a copy of this file that GitHub Pages serves; publish-kit.sh keeps it current.)
-# cleanup.cmd later deletes C:\ClaudeSupport, including this kit.
+# cleanup.cmd later deletes C:\ClaudeSupport, including this kit. If Claude was not chosen,
+# setup deletes it itself.
 
 $ErrorActionPreference = 'Stop'
 $Repo    = 'itamark87/claude-client-kit'
@@ -33,6 +35,6 @@ try {
 # Files from the internet carry a "downloaded" mark; the kit is ours, so clear it.
 Get-ChildItem -LiteralPath $KitDir -Recurse -File | Unblock-File
 Write-Host "Kit ready in $KitDir. Starting setup..." -ForegroundColor Green
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $KitDir 'windows\setup.ps1')
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $KitDir 'windows\setup.ps1') -Menu
 # The Run dialog's window closes when this ends; keep it open if setup stopped early.
 if ($LASTEXITCODE -ne 0) { Read-Host 'Setup stopped. Press Enter to close' }

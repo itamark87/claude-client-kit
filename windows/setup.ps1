@@ -1,10 +1,13 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Prepares a client PC for a temporary Claude Code support session.
+    Installs what a client PC needs: a temporary Claude Code session, RustDesk, Support Hub.
 
 .DESCRIPTION
     Start it with setup.cmd (double-click, no "Run as administrator").
+    A window asks what to install. RustDesk and Support Hub are always the newest release,
+    and stay on the PC. If only they are ticked, nothing of this kit is left behind.
+    When Claude is ticked:
       1. Creates a System Restore point (one UAC prompt, elevated child process).
       2. Records the machine's starting state in C:\ClaudeSupport\state.json.
       3. Installs Claude Code with the official native installer.
@@ -16,6 +19,11 @@
 
 .PARAMETER DryRun
     Show what would be done without changing anything.
+.PARAMETER Menu
+    Show the menu even when Claude Code is already running (install.ps1 uses this).
+    Without it, running setup again only shows or hides Claude's window.
+.PARAMETER Apps
+    Skip the menu and install these, separated by commas: Claude,RustDesk,SupportHub
 .PARAMETER LoginEmail
     Optional. Pre-fills the email on the claude.ai sign-in page.
 #>
@@ -23,6 +31,8 @@
 param(
     [switch]$DryRun,
     [switch]$SkipRestorePoint,
+    [switch]$Menu,
+    [string]$Apps = '',
     [string]$LoginEmail = '',
     # Classic mode: Claude Code in a visible window on this PC, answering in English.
     # Default: Remote Control, driven from claude.ai/code or the Claude app, window hidden.
@@ -57,6 +67,9 @@ $RustDeskApi            = 'https://api.github.com/repos/rustdesk/rustdesk/releas
 $RustDeskFallbackUrl    = 'https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.msi'
 $RustDeskFallbackSha256 = 'ce62a2b8a9071c295eb7a8661854005caeca502a27d99fee377ebc5e775efa8b'
 $RustDeskExe    = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
+# Support Hub (Itamar's own app). The source repo is private, so its installer is published as a
+# release of the public kit repo, by .github/workflows/release.yml in the support-hub repo.
+$SupportHubApi = 'https://api.github.com/repos/itamark87/claude-client-kit/releases/latest'
 $BrowserShim  = Join-Path $SupportRoot 'open-inprivate.cmd'
 $ClaudeExe    = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
 $VersionsDir  = Join-Path $env:USERPROFILE '.local\share\claude\versions'
@@ -295,10 +308,181 @@ if ($RestorePointOnly) {
 }
 
 # ---------------------------------------------------------------------------
+# Apps that stay on the PC: RustDesk and Support Hub
+# Only the downloaded installers are temporary (in C:\ClaudeSupport\downloads).
+# ---------------------------------------------------------------------------
+function Get-GitHubRelease([string]$Api, [string]$AssetPattern) {
+    # Newest release: the version (group 1 of the pattern, from the file name), the address,
+    # and the SHA-256 that GitHub records for the file.
+    $rel = Invoke-RestMethod -Uri $Api -UseBasicParsing -Headers @{ 'User-Agent' = 'claude-client-kit' } -TimeoutSec 30
+    foreach ($a in @($rel.assets)) {
+        if ($a.name -notmatch $AssetPattern) { continue }
+        $version = [version]$Matches[1]
+        if ($a.digest -match '^sha256:([0-9a-f]{64})$') {
+            return [pscustomobject]@{ Version = $version; Url = $a.browser_download_url; Sha256 = $Matches[1] }
+        }
+    }
+    throw 'no installer with a checksum in the latest release'
+}
+
+function Save-Installer($rel) {
+    $file = Join-Path $DownloadDir ([IO.Path]::GetFileName($rel.Url))
+    New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri $rel.Url -OutFile $file -UseBasicParsing
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    if ($hash -ne $rel.Sha256) {
+        Remove-Item -LiteralPath $file -Force
+        throw "The downloaded file does not match the checksum GitHub lists for it ($hash). Not installing it."
+    }
+    return $file
+}
+
+function Get-RustDeskVersion {
+    if (-not (Test-Path -LiteralPath $RustDeskExe)) { return $null }
+    try { return [version]((Get-Item -LiteralPath $RustDeskExe).VersionInfo.ProductVersion -replace '[^\d.].*$', '') }
+    catch { return [version]'0.0' }
+}
+
+function Get-SupportHubVersion {
+    # From "Apps & features". Found by the exe name, because the display name is Hebrew.
+    # HKCU: an early install for one user only; the new installer replaces it.
+    foreach ($hive in 'HKLM:', 'HKCU:') {
+        foreach ($k in @(Get-ItemProperty "$hive\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue)) {
+            $icon = $k.PSObject.Properties['DisplayIcon']
+            if (-not $icon -or $icon.Value -notmatch '\\SupportHub\.exe') { continue }
+            try { return [version]$k.DisplayVersion } catch { return [version]'0.0' }
+        }
+    }
+    return $null
+}
+
+function Install-RustDesk {
+    try { $rel = Get-GitHubRelease $RustDeskApi '^rustdesk-(\d+\.\d+\.\d+)-x86_64\.msi$' }
+    catch {
+        Say "RustDesk: could not read the latest release ($($_.Exception.Message)); using the known version." 'Yellow' 'WARN'
+        $rel = [pscustomobject]@{ Version = [version]([regex]::Match($RustDeskFallbackUrl, '(\d+\.\d+\.\d+)').Value); Url = $RustDeskFallbackUrl; Sha256 = $RustDeskFallbackSha256 }
+    }
+    $have = Get-RustDeskVersion
+    if ($have -and $have -ge $rel.Version) { return "RustDesk $have כבר מותקן, והוא מעודכן." }
+    Say "Downloading RustDesk $($rel.Version)..." 'White'
+    $msi = Save-Installer $rel
+    Say 'Installing RustDesk. Windows will ask for admin approval...' 'White'
+    $p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart')
+    if ($p.ExitCode -notin 0, 3010) { throw "msiexec exit code $($p.ExitCode)" }
+    if ($have) { return "RustDesk עודכן לגרסה $($rel.Version)." }
+    # Opened so its ID can be read.
+    if (Test-Path -LiteralPath $RustDeskExe) { Start-Process $RustDeskExe }
+    return "RustDesk $($rel.Version) הותקן."
+}
+
+function Install-SupportHub {
+    $rel = Get-GitHubRelease $SupportHubApi '^SupportHub-Setup-(\d+\.\d+\.\d+)\.exe$'
+    $have = Get-SupportHubVersion
+    if ($have -and $have -ge $rel.Version) { return "תוכנת התמיכה $have כבר מותקנת, והיא מעודכנת." }
+    Say "Downloading Support Hub $($rel.Version). It is large, so this can take a few minutes..." 'White'
+    $exe = Save-Installer $rel
+    # Not a silent install: its pages ask the client whether it should start with Windows.
+    Say 'Opening the Support Hub installer. Windows will ask for admin approval. Go through its pages...' 'White'
+    # Not -Wait: that also waits for the app the installer opens at the end, which stays open.
+    $p = Start-Process -FilePath $exe -Verb RunAs -PassThru
+    $p.WaitForExit()
+    $now = Get-SupportHubVersion
+    if (-not $now -or $now -lt $rel.Version) { throw 'The installer was closed before it finished.' }
+    return "תוכנת התמיכה $now הותקנה."
+}
+
+function Install-SelectedApps {
+    # Installs the ticked apps. One that fails does not stop the rest. Returns Hebrew lines
+    # for the last window, and sets $script:AppsFailed.
+    $script:AppsFailed = $false
+    $todo = @()
+    if ($doRustDesk)   { $todo += [pscustomobject]@{ Name = 'RustDesk';    Label = 'RustDesk';       Run = { Install-RustDesk } } }
+    if ($doSupportHub) { $todo += [pscustomobject]@{ Name = 'Support Hub'; Label = 'תוכנת התמיכה'; Run = { Install-SupportHub } } }
+    foreach ($app in $todo) {
+        if ($DryRun) { Write-Host "[DryRun] would install or update $($app.Name) to the newest release" -ForegroundColor Cyan; continue }
+        try {
+            $line = & $app.Run
+            Say "$($app.Name): done." 'Green'
+            $line
+        } catch {
+            $script:AppsFailed = $true
+            Say "$($app.Name) was not installed: $($_.Exception.Message)" 'Yellow' 'WARN'
+            "$($app.Label): ההתקנה לא הושלמה. $($_.Exception.Message)"
+        }
+    }
+}
+
+function Remove-KitLeftovers {
+    # Without a Claude visit there is no cleanup step, so remove what this run downloaded.
+    # state.json means a Claude visit is open: then everything waits for cleanup.cmd.
+    if ($DryRun -or (Test-Path -LiteralPath $StateFile)) { return }
+    foreach ($p in @($DownloadDir, (Join-Path $SupportRoot 'kit'), $LogFile)) {
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if ((Test-Path -LiteralPath $SupportRoot) -and -not (Get-ChildItem -LiteralPath $SupportRoot -Force)) {
+        Remove-Item -LiteralPath $SupportRoot -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Show-Menu([bool]$ClaudeRunning) {
+    # Returns the ticked names (Claude, RustDesk, SupportHub), or nothing if it was closed.
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    $rd = Get-RustDeskVersion
+    $hub = Get-SupportHubVersion
+    $items = @(
+        @{ Name = 'Claude'; Text = 'סיוע עם Claude'; Enabled = -not $ClaudeRunning
+           Note = $(if ($ClaudeRunning) { 'כבר פועל במחשב הזה.' } else { 'זמני. נמחק בניקוי בסוף הביקור.' }) }
+        @{ Name = 'RustDesk'; Text = 'RustDesk'; Enabled = $true
+           Note = $(if ($rd) { "גרסה $rd מותקנת. סימון יעדכן אותה אם יש חדשה." } else { 'גישה מרחוק. נשאר במחשב.' }) }
+        @{ Name = 'SupportHub'; Text = 'תוכנת התמיכה של איתמר'; Enabled = $true
+           Note = $(if ($hub) { "גרסה $hub מותקנת. סימון יעדכן אותה אם יש חדשה." } else { 'הדרכות, קיצורים ותמיכה. נשארת במחשב.' }) }
+    )
+    $form = New-Object System.Windows.Forms.Form -Property @{
+        Text = 'התקנה במחשב של לקוח'; RightToLeft = 'Yes'; RightToLeftLayout = $true
+        Font = New-Object System.Drawing.Font('Segoe UI', 11); AutoScaleMode = 'Font'
+        FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false
+        StartPosition = 'CenterScreen'; TopMost = $true; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'
+    }
+    # The table lays the rows out by their real text size, so it also fits a scaled display.
+    $table = New-Object System.Windows.Forms.TableLayoutPanel -Property @{
+        AutoSize = $true; ColumnCount = 1; Padding = New-Object System.Windows.Forms.Padding(20, 16, 20, 16)
+    }
+    $form.Controls.Add($table)
+    $table.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+        Text = 'מה להתקין?'; AutoSize = $true; Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
+        Margin = New-Object System.Windows.Forms.Padding(3, 0, 3, 10)
+    }))
+    $boxes = @()
+    foreach ($i in $items) {
+        $box = New-Object System.Windows.Forms.CheckBox -Property @{ Text = $i.Text; Name = $i.Name; Enabled = $i.Enabled; AutoSize = $true }
+        $note = New-Object System.Windows.Forms.Label -Property @{
+            Text = $i.Note; AutoSize = $true; ForeColor = [System.Drawing.SystemColors]::GrayText
+            Font = New-Object System.Drawing.Font('Segoe UI', 9); Margin = New-Object System.Windows.Forms.Padding(22, 0, 3, 10)
+        }
+        $table.Controls.Add($box); $table.Controls.Add($note)
+        $boxes += $box
+    }
+    $buttons = New-Object System.Windows.Forms.FlowLayoutPanel -Property @{ AutoSize = $true; Margin = New-Object System.Windows.Forms.Padding(0, 8, 0, 0) }
+    $ok = New-Object System.Windows.Forms.Button -Property @{ Text = 'התקן'; DialogResult = 'OK'; Enabled = $false; AutoSize = $true; MinimumSize = New-Object System.Drawing.Size(110, 34) }
+    $cancel = New-Object System.Windows.Forms.Button -Property @{ Text = 'ביטול'; DialogResult = 'Cancel'; AutoSize = $true; MinimumSize = New-Object System.Drawing.Size(110, 34) }
+    $buttons.Controls.Add($ok); $buttons.Controls.Add($cancel)
+    $table.Controls.Add($buttons)
+    $form.AcceptButton = $ok; $form.CancelButton = $cancel
+    foreach ($b in $boxes) { $b.Add_CheckedChanged({ $ok.Enabled = @($boxes | Where-Object { $_.Checked }).Count -gt 0 }) }
+    $form.Add_Shown({ $form.Activate() })
+    try {
+        if ($form.ShowDialog() -ne 'OK') { return }
+        return @($boxes | Where-Object { $_.Checked } | ForEach-Object { $_.Name })
+    } finally { $form.Dispose() }
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 Write-Host ''
-Say '=== Preparing this PC for a Claude Code support session ===' 'White'
+Say '=== Client PC setup ===' 'White'
 if ($DryRun) { Say 'DryRun: only showing what would be done. Nothing is changed.' 'Cyan' }
 
 # A click inside the classic console starts "Select" mode, which freezes the script
@@ -316,22 +500,12 @@ try {
     }
 } catch { }
 
-# 1. Guards ----------------------------------------------------------------
-$consoleUser = (Get-CimInstance Win32_ComputerSystem).UserName
-$thisUser = "$env:USERDOMAIN\$env:USERNAME"
-if ($consoleUser -and ($consoleUser -ne $thisUser)) {
-    Say "This script runs as $thisUser, but the signed-in user is $consoleUser." 'Red' 'ERROR'
-    Say 'That would install into the wrong profile. Close this and double-click setup.cmd normally.' 'Red' 'ERROR'
-    exit 1
-}
-if (Test-IsElevated) {
-    $q = "הסקריפט רץ עם הרשאות מנהל, ולכן גם Claude Code ירוץ עם הרשאות מנהל.`n`nעדיף לסגור ולהפעיל את setup.cmd בלחיצה כפולה רגילה, בלי 'הפעל כמנהל'.`n`nלהמשיך בכל זאת?"
-    if (-not $DryRun -and (Show-Dialog $q 'YesNo' 'Warning') -ne 'Yes') { exit 1 }
-}
-
-# Already running in Remote Control mode? Then this run only shows or hides its window.
+# 1. What to do --------------------------------------------------------------
+# Already running in Remote Control mode? Then this run only shows or hides its window,
+# unless the menu or a list of apps was asked for.
 $rcWindow = Get-RcWindow
-if ($rcWindow -ne [IntPtr]::Zero) {
+$claudeRunning = $rcWindow -ne [IntPtr]::Zero
+if ($claudeRunning -and -not $Menu -and -not $Apps) {
     if ($DryRun) { Say '[DryRun] Remote Control is running; would show or hide its window.' 'Cyan'; exit 0 }
     if ([ClaudeSupport.Win]::IsWindowVisible($rcWindow)) {
         [void][ClaudeSupport.Win]::ShowWindow($rcWindow, 0)   # SW_HIDE
@@ -342,6 +516,39 @@ if ($rcWindow -ne [IntPtr]::Zero) {
         Say 'Claude Code is running. Its window is shown. Run setup again to hide it.' 'Green'
     }
     exit 0
+}
+
+$known = @('Claude', 'RustDesk', 'SupportHub')
+if ($Apps) {
+    $chosen = @($Apps -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $unknown = @($chosen | Where-Object { $known -notcontains $_ })
+    if ($unknown) { Say "Unknown in -Apps: $($unknown -join ', '). Use: $($known -join ', ')." 'Red' 'ERROR'; exit 1 }
+} elseif ($Local) {
+    $chosen = @('Claude')   # classic mode is only about Claude
+} else {
+    $chosen = @(Show-Menu $claudeRunning)
+}
+$doClaude     = ($chosen -contains 'Claude') -and -not $claudeRunning
+$doRustDesk   = $chosen -contains 'RustDesk'
+$doSupportHub = $chosen -contains 'SupportHub'
+if (-not ($doClaude -or $doRustDesk -or $doSupportHub)) {
+    Say 'Nothing to install.' 'Yellow'
+    Remove-KitLeftovers
+    exit 0
+}
+Say "To install: $($chosen -join ', ')"
+
+# 1b. Guards ---------------------------------------------------------------
+$consoleUser = (Get-CimInstance Win32_ComputerSystem).UserName
+$thisUser = "$env:USERDOMAIN\$env:USERNAME"
+if ($doClaude -and $consoleUser -and ($consoleUser -ne $thisUser)) {
+    Say "This script runs as $thisUser, but the signed-in user is $consoleUser." 'Red' 'ERROR'
+    Say 'That would install into the wrong profile. Close this and double-click setup.cmd normally.' 'Red' 'ERROR'
+    exit 1
+}
+if ($doClaude -and (Test-IsElevated)) {
+    $q = "הסקריפט רץ עם הרשאות מנהל, ולכן גם Claude Code ירוץ עם הרשאות מנהל.`n`nעדיף לסגור ולהפעיל את setup.cmd בלחיצה כפולה רגילה, בלי 'הפעל כמנהל'.`n`nלהמשיך בכל זאת?"
+    if (-not $DryRun -and (Show-Dialog $q 'YesNo' 'Warning') -ne 'Yes') { exit 1 }
 }
 
 # Free space: the native install needs a few hundred MB, and a restore point on a
@@ -366,7 +573,9 @@ function Test-Https([string]$Url) {
     try { Invoke-WebRequest -Uri $Url -UseBasicParsing -Method Head -TimeoutSec 20 | Out-Null; return $true }
     catch { return [bool]$_.Exception.Response }
 }
-$needHosts = @('claude.ai', 'downloads.claude.ai', 'api.anthropic.com', 'platform.claude.com', 'github.com')
+$needHosts = @()
+if ($doClaude) { $needHosts += 'claude.ai', 'downloads.claude.ai', 'api.anthropic.com', 'platform.claude.com' }
+if ($doRustDesk -or $doSupportHub) { $needHosts += 'github.com' }
 $blocked = @($needHosts | Where-Object { -not (Test-Https "https://$_") })
 if ($blocked) {
     Say ("Cannot reach: " + ($blocked -join ', ')) 'Red' 'ERROR'
@@ -376,23 +585,33 @@ if ($blocked) {
     $ipv4Works = ($LASTEXITCODE -eq 0)
     if ($ipv4Works) {
         Say 'Over IPv4 it works, so IPv6 on this computer is broken.' 'Yellow'
-        $msg = "החיבור לאינטרנט במחשב הזה לא עובד עם IPv6, ולכן ההתקנה לא יכולה להוריד את Claude.`n(הדפדפן עובד, כי הוא עוקף את זה לבד.)`n`n" +
+        $msg = "החיבור לאינטרנט במחשב הזה לא עובד עם IPv6, ולכן ההתקנה לא יכולה להוריד את התוכנות.`n(הדפדפן עובד, כי הוא עוקף את זה לבד.)`n`n" +
                "הפתרון: לכבות IPv6 בחיבור הרשת:`n1. Win+R, להקליד ncpa.cpl, ו-Enter.`n2. לחיצה ימנית על החיבור הפעיל (Wi-Fi או Ethernet), ואז Properties.`n3. להוריד את הסימון מ-Internet Protocol Version 6, ו-OK.`n`nאחר כך להפעיל שוב את ההתקנה."
     } else {
-        $msg = "אין חיבור מהמחשב הזה לאתרים ש-Claude צריך:`n" + ($blocked -join "`n") + "`n`n" +
-               "אולי אין אינטרנט, או שיש סינון אינטרנט (בראוטר, אצל ספק האינטרנט, או תוכנת סינון). בלי גישה לאתרים האלה Claude לא יעבוד במחשב הזה."
+        $msg = "אין חיבור מהמחשב הזה לאתרים שההתקנה צריכה:`n" + ($blocked -join "`n") + "`n`n" +
+               "אולי אין אינטרנט, או שיש סינון אינטרנט (בראוטר, אצל ספק האינטרנט, או תוכנת סינון). בלי גישה לאתרים האלה אי אפשר להתקין."
     }
     if (-not $DryRun) { Show-Dialog $msg 'OK' 'Error' | Out-Null }
     exit 1
 }
 
 # 2. Folders ---------------------------------------------------------------
-foreach ($dir in @($SupportRoot, $ConfigDir, $WorkDir)) {
+foreach ($dir in @($SupportRoot) + $(if ($doClaude) { $ConfigDir, $WorkDir })) {
     if (-not (Test-Path $dir)) {
         Invoke-Step "Create folder $dir" { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     }
 }
 Say "Log: $LogFile"
+
+# Without Claude: install the apps and stop here. No state file, no restore point, no cleanup.
+if (-not $doClaude) {
+    $appLines = @(Install-SelectedApps)
+    if ($DryRun) { exit 0 }
+    Show-Dialog ($appLines -join "`n`n") 'OK' $(if ($AppsFailed) { 'Warning' } else { 'Information' }) | Out-Null
+    if ($AppsFailed) { exit 1 }   # the log stays, and the next run removes it
+    Remove-KitLeftovers
+    exit 0
+}
 
 # 3. Starting state (only on the first run, so a rerun can't mistake our install for the client's)
 if (Test-Path $StateFile) {
@@ -430,7 +649,7 @@ Say ('Before this visit: Git={0}  Node={1}  Claude={2}' -f $state.preexisting.gi
 function Save-State { if (-not $DryRun) { $state | ConvertTo-Json -Depth 5 | Set-Content -Path $StateFile -Encoding UTF8 } }
 
 # Client name and reply language, asked once per visit (a rerun reuses them).
-foreach ($k in @('clientName', 'language', 'useProject', 'rustDesk', 'shortcutDir')) {
+foreach ($k in @('clientName', 'language', 'useProject', 'shortcutDir')) {
     if (-not $state.PSObject.Properties[$k]) { $state | Add-Member -NotePropertyName $k -NotePropertyValue $null }
 }
 if ($Local) {
@@ -501,68 +720,8 @@ if ($SkipRestorePoint) {
     }
 }
 
-# 4b. RustDesk (optional, stays installed for later visits) ----------------
-# Only the downloaded installer is temporary (in C:\ClaudeSupport\downloads, deleted by cleanup).
-function Get-RustDeskRelease {
-    try {
-        $rel = Invoke-RestMethod -Uri $RustDeskApi -UseBasicParsing -Headers @{ 'User-Agent' = 'claude-client-kit' } -TimeoutSec 30
-        $a = @($rel.assets | Where-Object { $_.name -match '^rustdesk-[\d.]+-x86_64\.msi$' })[0]
-        if ($a -and $a.digest -match '^sha256:([0-9a-f]{64})$') {
-            return [pscustomobject]@{ Version = [version]($rel.tag_name.TrimStart('v')); Url = $a.browser_download_url; Sha256 = $Matches[1] }
-        }
-        Write-Log 'RustDesk: no x86_64 MSI with a checksum in the latest release; using the known version.'
-    } catch { Write-Log "RustDesk: could not read the latest release ($($_.Exception.Message)); using the known version." }
-    return [pscustomobject]@{ Version = [version]([regex]::Match($RustDeskFallbackUrl, '(\d+\.\d+\.\d+)').Value); Url = $RustDeskFallbackUrl; Sha256 = $RustDeskFallbackSha256 }
-}
-function Install-RustDesk($rel) {
-    $msi = Join-Path $DownloadDir ([IO.Path]::GetFileName($rel.Url))
-    Say "Downloading RustDesk $($rel.Version)..." 'White'
-    New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null
-    $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri $rel.Url -OutFile $msi -UseBasicParsing
-    $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
-    if ($hash -ne $rel.Sha256) {
-        Remove-Item -LiteralPath $msi -Force
-        throw "The downloaded file does not match the checksum GitHub lists for it ($hash). Not installing it."
-    }
-    Say 'Installing RustDesk. Windows will ask for admin approval...' 'White'
-    $p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart')
-    if ($p.ExitCode -notin 0, 3010) { throw "msiexec exit code $($p.ExitCode)" }
-}
-if ($Local -or $state.rustDesk -in 'declined', 'installed', 'updated', 'current') {
-    # Not asked: local visit, or already handled in this visit.
-    if (Test-Path -LiteralPath $RustDeskExe) { Say 'RustDesk is installed.' }
-} elseif ($DryRun) {
-    Write-Host "[DryRun] would install or update RustDesk to the newest release (from $RustDeskApi)" -ForegroundColor Cyan
-} elseif (Test-Path -LiteralPath $RustDeskExe) {
-    # Already installed (from an earlier visit): offer the newest version if it's older.
-    $rel = Get-RustDeskRelease
-    $have = $null
-    try { $have = [version]((Get-Item -LiteralPath $RustDeskExe).VersionInfo.ProductVersion -replace '[^\d.].*$', '') } catch { }
-    if ($have -and $have -ge $rel.Version) {
-        Say "RustDesk $have is installed and up to date."
-        $state.rustDesk = 'current'; Save-State
-    } elseif (Confirm-Dialog "RustDesk $(if ($have) { $have } else { '' }) מותקן. יש גרסה חדשה יותר: $($rel.Version).`n`nלעדכן? Windows יבקש אישור מנהל.") {
-        try {
-            Install-RustDesk $rel
-            $state.rustDesk = 'updated'; Save-State
-            Say "RustDesk updated to $($rel.Version)." 'Green'
-        } catch { Say "RustDesk was not updated: $($_.Exception.Message)" 'Yellow' 'WARN' }
-    } else {
-        $state.rustDesk = 'declined'; Save-State
-    }
-} elseif (-not (Confirm-Dialog "להתקין RustDesk לגישה מרחוק?`n`nהתוכנה תישאר במחשב גם אחרי הביקור, כדי שאפשר יהיה להתחבר בפעם הבאה. בלי סיסמה קבועה: בכל חיבור צריך את האישור של בעל המחשב.`n`nWindows יבקש אישור מנהל.")) {
-    $state.rustDesk = 'declined'; Save-State
-} else {
-    try {
-        Install-RustDesk (Get-RustDeskRelease)
-        $state.rustDesk = 'installed'; Save-State
-        Say 'RustDesk installed. Opening it, so its ID can be read.' 'Green'
-        if (Test-Path -LiteralPath $RustDeskExe) { Start-Process $RustDeskExe }
-    } catch {
-        Say "RustDesk was not installed: $($_.Exception.Message)" 'Yellow' 'WARN'
-    }
-}
+# 4b. The other ticked apps, after the restore point -----------------------
+$appLines = @(Install-SelectedApps)
 
 # 5. Install Claude Code ---------------------------------------------------
 # All Claude data (including what the installer writes) goes to our folder.
@@ -874,6 +1033,7 @@ if (-not $Local) {
         if ($con.HasExited) { throw 'Remote Control stopped right after starting. Run setup.cmd -Local to see why.' }
         # Full paths, each on its own line, so they can be pasted into Win+R (also over AnyDesk).
         $tail = $(if ($scDir) { "`n`nבשולחן העבודה יש תיקייה Claude Support עם קיצורי דרך לשני הקבצים האלה. הניקוי מוחק אותה." } else { '' })
+        if ($appLines) { $tail = "`n`n" + ($appLines -join "`n") + $tail }
         $tail = "$tail`n`nכדי להציג או להסתיר את החלון, הפעל שוב:`n$(Join-Path $PSScriptRoot 'setup.cmd')`n`nבסוף הביקור, הפעל (Win+R):`n$(Join-Path $PSScriptRoot 'cleanup.cmd')"
         if ($state.useProject -eq 'yes') {
             Say "Remote Control is running on computer $env:COMPUTERNAME. Work from the client's claude.ai project." 'Green'
