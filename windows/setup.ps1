@@ -7,6 +7,8 @@
     Start it with setup.cmd (double-click, no "Run as administrator").
     A window asks what to install. RustDesk and Support Hub are always the newest release,
     and stay on the PC. If only they are ticked, nothing of this kit is left behind.
+    Everything ticked downloads at the same time. Claude is set up first, then RustDesk,
+    then Support Hub.
     When Claude is ticked:
       1. Creates a System Restore point (one UAC prompt, elevated child process).
       2. Records the machine's starting state in C:\ClaudeSupport\state.json.
@@ -70,6 +72,8 @@ $RustDeskExe    = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
 # Support Hub (Itamar's own app). The source repo is private, so its installer is published as a
 # release of the public kit repo, by .github/workflows/release.yml in the support-hub repo.
 $SupportHubApi = 'https://api.github.com/repos/itamark87/claude-client-kit/releases/latest'
+$InstallOut   = Join-Path $SupportRoot 'install-output.log'
+$InstallErr   = Join-Path $SupportRoot 'install-error.log'
 $BrowserShim  = Join-Path $SupportRoot 'open-inprivate.cmd'
 $ClaudeExe    = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
 $VersionsDir  = Join-Path $env:USERPROFILE '.local\share\claude\versions'
@@ -325,17 +329,31 @@ function Get-GitHubRelease([string]$Api, [string]$AssetPattern) {
     throw 'no installer with a checksum in the latest release'
 }
 
-function Save-Installer($rel) {
+function Start-Download($rel) {
+    # In a background job, so several downloads run at once. It ends with this window.
     $file = Join-Path $DownloadDir ([IO.Path]::GetFileName($rel.Url))
     New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null
-    $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri $rel.Url -OutFile $file -UseBasicParsing
-    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-    if ($hash -ne $rel.Sha256) {
-        Remove-Item -LiteralPath $file -Force
+    $job = Start-Job -ArgumentList $rel.Url, $file -ScriptBlock {
+        param($Url, $File)
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $Url -OutFile $File -UseBasicParsing
+    }
+    return [pscustomobject]@{ Job = $job; File = $file; Sha256 = $rel.Sha256 }
+}
+
+function Wait-Download($download) {
+    # Returns the file once it is complete and matches its checksum.
+    if ($download.Job.State -eq 'Running') { Say 'Waiting for its download to finish...' }
+    Wait-Job $download.Job | Out-Null
+    try { Receive-Job $download.Job -ErrorAction Stop | Out-Null } finally { Remove-Job $download.Job -Force }
+    $hash = (Get-FileHash -LiteralPath $download.File -Algorithm SHA256).Hash
+    if ($hash -ne $download.Sha256) {
+        Remove-Item -LiteralPath $download.File -Force
         throw "The downloaded file does not match the checksum GitHub lists for it ($hash). Not installing it."
     }
-    return $file
+    return $download.File
 }
 
 function Get-RustDeskVersion {
@@ -357,60 +375,122 @@ function Get-SupportHubVersion {
     return $null
 }
 
-function Install-RustDesk {
-    try { $rel = Get-GitHubRelease $RustDeskApi '^rustdesk-(\d+\.\d+\.\d+)-x86_64\.msi$' }
+function Get-RustDeskRelease {
+    try { return Get-GitHubRelease $RustDeskApi '^rustdesk-(\d+\.\d+\.\d+)-x86_64\.msi$' }
     catch {
         Say "RustDesk: could not read the latest release ($($_.Exception.Message)); using the known version." 'Yellow' 'WARN'
-        $rel = [pscustomobject]@{ Version = [version]([regex]::Match($RustDeskFallbackUrl, '(\d+\.\d+\.\d+)').Value); Url = $RustDeskFallbackUrl; Sha256 = $RustDeskFallbackSha256 }
+        return [pscustomobject]@{ Version = [version]([regex]::Match($RustDeskFallbackUrl, '(\d+\.\d+\.\d+)').Value); Url = $RustDeskFallbackUrl; Sha256 = $RustDeskFallbackSha256 }
     }
-    $have = Get-RustDeskVersion
-    if ($have -and $have -ge $rel.Version) { return "RustDesk $have כבר מותקן, והוא מעודכן." }
-    Say "Downloading RustDesk $($rel.Version)..." 'White'
-    $msi = Save-Installer $rel
+}
+
+function Install-RustDesk($app, [string]$msi) {
     Say 'Installing RustDesk. Windows will ask for admin approval...' 'White'
     $p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart')
     if ($p.ExitCode -notin 0, 3010) { throw "msiexec exit code $($p.ExitCode)" }
-    if ($have) { return "RustDesk עודכן לגרסה $($rel.Version)." }
+    if ($app.Have) { return "RustDesk עודכן לגרסה $($app.Release.Version)." }
     # Opened so its ID can be read.
     if (Test-Path -LiteralPath $RustDeskExe) { Start-Process $RustDeskExe }
-    return "RustDesk $($rel.Version) הותקן."
+    return "RustDesk $($app.Release.Version) הותקן."
 }
 
-function Install-SupportHub {
-    $rel = Get-GitHubRelease $SupportHubApi '^SupportHub-Setup-(\d+\.\d+\.\d+)\.exe$'
-    $have = Get-SupportHubVersion
-    if ($have -and $have -ge $rel.Version) { return "תוכנת התמיכה $have כבר מותקנת, והיא מעודכנת." }
-    Say "Downloading Support Hub $($rel.Version). It is large, so this can take a few minutes..." 'White'
-    $exe = Save-Installer $rel
+function Install-SupportHub($app, [string]$exe) {
     # Not a silent install: its pages ask the client whether it should start with Windows.
     Say 'Opening the Support Hub installer. Windows will ask for admin approval. Go through its pages...' 'White'
     # Not -Wait: that also waits for the app the installer opens at the end, which stays open.
     $p = Start-Process -FilePath $exe -Verb RunAs -PassThru
     $p.WaitForExit()
     $now = Get-SupportHubVersion
-    if (-not $now -or $now -lt $rel.Version) { throw 'The installer was closed before it finished.' }
+    if (-not $now -or $now -lt $app.Release.Version) { throw 'The installer was closed before it finished.' }
     return "תוכנת התמיכה $now הותקנה."
 }
 
-function Install-SelectedApps {
-    # Installs the ticked apps. One that fails does not stop the rest. Returns Hebrew lines
-    # for the last window, and sets $script:AppsFailed.
-    $script:AppsFailed = $false
-    $todo = @()
-    if ($doRustDesk)   { $todo += [pscustomobject]@{ Name = 'RustDesk';    Label = 'RustDesk';       Run = { Install-RustDesk } } }
-    if ($doSupportHub) { $todo += [pscustomobject]@{ Name = 'Support Hub'; Label = 'תוכנת התמיכה'; Run = { Install-SupportHub } } }
-    foreach ($app in $todo) {
-        if ($DryRun) { Write-Host "[DryRun] would install or update $($app.Name) to the newest release" -ForegroundColor Cyan; continue }
+function Start-AppDownloads {
+    # Starts downloading the ticked apps, all at once, and returns them in install order.
+    # An app that fails here keeps its error for Install-SelectedApps.
+    $apps = @()
+    if ($doRustDesk) {
+        $apps += [pscustomobject]@{ Name = 'RustDesk'; Label = 'RustDesk'; Have = Get-RustDeskVersion; Release = $null; Download = $null; Error = ''
+            Find = { Get-RustDeskRelease }; Install = ${function:Install-RustDesk} }
+    }
+    if ($doSupportHub) {
+        $apps += [pscustomobject]@{ Name = 'Support Hub'; Label = 'תוכנת התמיכה'; Have = Get-SupportHubVersion; Release = $null; Download = $null; Error = ''
+            Find = { Get-GitHubRelease $SupportHubApi '^SupportHub-Setup-(\d+\.\d+\.\d+)\.exe$' }; Install = ${function:Install-SupportHub} }
+    }
+    foreach ($app in $apps) {
+        if ($DryRun) { Write-Host "[DryRun] would start downloading the newest $($app.Name)" -ForegroundColor Cyan; continue }
         try {
-            $line = & $app.Run
-            Say "$($app.Name): done." 'Green'
-            $line
+            $app.Release = & $app.Find
+            if ($app.Have -and $app.Have -ge $app.Release.Version) { continue }
+            $app.Download = Start-Download $app.Release
+            Say "Downloading $($app.Name) $($app.Release.Version) in the background." 'White'
+        } catch { $app.Error = $_.Exception.Message }
+    }
+    return $apps
+}
+
+function Install-SelectedApps($apps) {
+    # Installs what Start-AppDownloads returned, one after the other. One that fails does not
+    # stop the rest. Returns Hebrew lines for the last window, and sets $script:AppsFailed.
+    $script:AppsFailed = $false
+    foreach ($app in $apps) {
+        if ($DryRun) { Write-Host "[DryRun] would install or update $($app.Name) to the newest release" -ForegroundColor Cyan; continue }
+        Say "$($app.Name):" 'White'
+        try {
+            if ($app.Error) { throw $app.Error }
+            if ($app.Download) {
+                & $app.Install $app (Wait-Download $app.Download)
+                Say "$($app.Name): done." 'Green'
+            } else {
+                Say "$($app.Name) $($app.Have) is installed and up to date." 'Green'
+                "$($app.Label) $($app.Have): הגרסה המעודכנת כבר מותקנת."
+            }
         } catch {
             $script:AppsFailed = $true
             Say "$($app.Name) was not installed: $($_.Exception.Message)" 'Yellow' 'WARN'
             "$($app.Label): ההתקנה לא הושלמה. $($_.Exception.Message)"
         }
     }
+}
+
+function Start-ClaudeInstaller {
+    # The official installer downloads and installs in one go, so it runs in the background
+    # while the questions and the restore point are handled. Wait-ClaudeInstaller finishes it.
+    $cmd = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm $InstallerUrl | iex"
+    $p = Start-Process powershell.exe -NoNewWindow -PassThru `
+        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd) `
+        -RedirectStandardOutput $InstallOut -RedirectStandardError $InstallErr
+    $null = $p.Handle   # without this, ExitCode is empty after the process ends
+    return $p
+}
+
+function Wait-ClaudeInstaller($process) {
+    $process.WaitForExit()
+    foreach ($f in @($InstallOut, $InstallErr)) {
+        if (Test-Path $f) {
+            $text = Get-Content $f -Raw -Encoding UTF8
+            if ($text) { Write-Host $text; Write-Log "installer: $text" }
+            Remove-Item $f -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not (Test-Path $ClaudeExe)) {
+        throw "Installer finished (exit $($process.ExitCode)) but $ClaudeExe was not found."
+    }
+}
+
+function Stop-Setup {
+    # The visit was cancelled in a question. The download jobs end with this window; the Claude
+    # installer is a process of its own, so stop it and what it started.
+    if ($claudeInstaller -and -not $claudeInstaller.HasExited) {
+        & taskkill.exe /PID $claudeInstaller.Id /T /F 2>&1 | Out-Null
+    }
+    exit 1
+}
+
+function Exit-ClaudeFailed([string]$Text) {
+    # Claude could not be set up. The other ticked apps are still installed.
+    $lines = @($Text) + @(Install-SelectedApps $selectedApps)
+    Show-Dialog ($lines -join "`n`n") 'OK' 'Warning' | Out-Null
+    exit 1
 }
 
 function Remove-KitLeftovers {
@@ -603,9 +683,12 @@ foreach ($dir in @($SupportRoot) + $(if ($doClaude) { $ConfigDir, $WorkDir })) {
 }
 Say "Log: $LogFile"
 
+$claudeInstaller = $null
+$selectedApps = @(Start-AppDownloads)
+
 # Without Claude: install the apps and stop here. No state file, no restore point, no cleanup.
 if (-not $doClaude) {
-    $appLines = @(Install-SelectedApps)
+    $appLines = @(Install-SelectedApps $selectedApps)
     if ($DryRun) { exit 0 }
     Show-Dialog ($appLines -join "`n`n") 'OK' $(if ($AppsFailed) { 'Warning' } else { 'Information' }) | Out-Null
     if ($AppsFailed) { exit 1 }   # the log stays, and the next run removes it
@@ -648,6 +731,19 @@ Say ('Before this visit: Git={0}  Node={1}  Claude={2}' -f $state.preexisting.gi
 
 function Save-State { if (-not $DryRun) { $state | ConvertTo-Json -Depth 5 | Set-Content -Path $StateFile -Encoding UTF8 } }
 
+# Start Claude's installer now, so it downloads while the questions below are answered.
+# All Claude data (including what the installer writes) goes to our folder.
+$env:CLAUDE_CONFIG_DIR = $ConfigDir
+if (-not (Test-Path $ClaudeExe)) {
+    Invoke-Step "Run $InstallerUrl in the background" {
+        # Recorded first: if this visit stops in the middle, cleanup still removes what was added.
+        $state.installedClaude = $true
+        Save-State
+        $script:claudeInstaller = Start-ClaudeInstaller
+        Say 'Downloading and installing Claude Code in the background.' 'White'
+    }
+}
+
 # Client name and reply language, asked once per visit (a rerun reuses them).
 foreach ($k in @('clientName', 'language', 'useProject', 'shortcutDir')) {
     if (-not $state.PSObject.Properties[$k]) { $state | Add-Member -NotePropertyName $k -NotePropertyValue $null }
@@ -660,7 +756,7 @@ if ($Local) {
 } else {
     while (-not $state.clientName) {
         $state.clientName = Read-TextDialog "שם הלקוח:`n`nהשם יופיע בשם הסשן ב-claude.ai/code, כדי שתמצא אותו אחר כך."
-        if (-not $state.clientName -and -not (Confirm-Dialog 'לא הוזן שם. לנסות שוב?')) { exit 1 }
+        if (-not $state.clientName -and -not (Confirm-Dialog 'לא הוזן שם. לנסות שוב?')) { Stop-Setup }
     }
     if (-not $state.language) {
         $state.language = $(if ((Show-Dialog 'ש-Claude יענה בעברית?' 'YesNo' 'Question') -eq 'Yes') { 'he' } else { 'en' })
@@ -710,7 +806,7 @@ if ($SkipRestorePoint) {
         }
         if ($rp.enabledProtection) { Say 'System Protection was turned on for drive C, as you approved.' 'Yellow' 'WARN' }
         if ($rp.status -notin @('created', 'throttled')) {
-            if (-not (Confirm-Dialog "לא נוצרה נקודת שחזור.`n`nלהמשיך בהתקנה בלי נקודת שחזור?")) { exit 1 }
+            if (-not (Confirm-Dialog "לא נוצרה נקודת שחזור.`n`nלהמשיך בהתקנה בלי נקודת שחזור?")) { Stop-Setup }
         }
         $state.restorePoint = [pscustomobject]@{
             status = $rp.status; message = $rp.message; date = (Get-Date -Format 'yyyy-MM-dd')
@@ -720,37 +816,17 @@ if ($SkipRestorePoint) {
     }
 }
 
-# 4b. The other ticked apps, after the restore point -----------------------
-$appLines = @(Install-SelectedApps)
-
 # 5. Install Claude Code ---------------------------------------------------
-# All Claude data (including what the installer writes) goes to our folder.
-$env:CLAUDE_CONFIG_DIR = $ConfigDir
-if (Test-Path $ClaudeExe) {
-    Say "Claude Code is already installed at $ClaudeExe. Not reinstalling."
-} else {
-    Say 'Installing Claude Code with the official installer. This can take a minute...' 'White'
-    Invoke-Step "Run $InstallerUrl" {
-        $out = Join-Path $SupportRoot 'install-output.log'
-        $err = Join-Path $SupportRoot 'install-error.log'
-        $cmd = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm $InstallerUrl | iex"
-        $p = Start-Process powershell.exe -NoNewWindow -Wait -PassThru `
-            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd) `
-            -RedirectStandardOutput $out -RedirectStandardError $err
-        foreach ($f in @($out, $err)) {
-            if (Test-Path $f) {
-                $text = Get-Content $f -Raw -Encoding UTF8
-                if ($text) { Write-Host $text; Write-Log "installer: $text" }
-                Remove-Item $f -ErrorAction SilentlyContinue
-            }
-        }
-        if (-not (Test-Path $ClaudeExe)) {
-            throw "Installer finished (exit $($p.ExitCode)) but $ClaudeExe was not found."
-        }
-        $state.installedClaude = $true
-        Save-State
+if ($claudeInstaller) {
+    Say 'Finishing the Claude Code install. This can take a minute...' 'White'
+    try { Wait-ClaudeInstaller $claudeInstaller }
+    catch {
+        Say "Claude Code was not installed: $($_.Exception.Message)" 'Red' 'ERROR'
+        Exit-ClaudeFailed "ההתקנה של Claude לא הושלמה.`n$($_.Exception.Message)`n`nאפשר להפעיל את ההתקנה שוב."
     }
-    if (-not $DryRun) { Say 'Claude Code installed.' 'Green' }
+    Say 'Claude Code installed.' 'Green'
+} elseif (-not $DryRun) {
+    Say "Claude Code is already installed at $ClaudeExe. Not reinstalling."
 }
 
 # 6. Launcher and InPrivate browser shim ----------------------------------
@@ -960,8 +1036,7 @@ if ($DryRun) {
     & cmd.exe /c "`"$Launcher`" $loginArgs"
     if (-not (Test-LoggedIn)) {
         Say 'Sign-in did not finish. Run setup.cmd again; it continues from this step.' 'Red' 'ERROR'
-        Show-Dialog "ההתחברות לא הושלמה.`n`nאפשר להפעיל את setup.cmd שוב, והוא ימשיך מהשלב הזה." 'OK' 'Warning' | Out-Null
-        exit 1
+        Exit-ClaudeFailed "ההתחברות ל-Claude לא הושלמה.`n`nאפשר להפעיל את setup.cmd שוב, והוא ימשיך מהשלב הזה."
     }
     Say 'Signed in.' 'Green'
 }
@@ -1026,24 +1101,35 @@ if (-not $Local) {
     Invoke-Step 'Start Claude Code with Remote Control (hidden window)' {
         $env:CS_SESSION_NAME = $SessionName
         $env:CS_RC_FLAGS = $(if ($state.useProject -eq 'yes') { '--no-create-session-in-dir' } else { '' })
-        $con = Start-Process (Join-Path $env:SystemRoot 'System32\conhost.exe') -WindowStyle Hidden -PassThru `
+        $script:con = Start-Process (Join-Path $env:SystemRoot 'System32\conhost.exe') -WindowStyle Hidden -PassThru `
             -ArgumentList @('cmd.exe', '/c', "`"$RcLauncher`"")
         Set-Content -LiteralPath $RcPidFile -Value $con.Id -Encoding ASCII
         Start-Sleep -Seconds 8
-        if ($con.HasExited) { throw 'Remote Control stopped right after starting. Run setup.cmd -Local to see why.' }
+    }
+    if (-not $DryRun -and $con.HasExited) {
+        Say 'Remote Control stopped right after starting. Run setup.cmd -Local to see why.' 'Red' 'ERROR'
+        Exit-ClaudeFailed "Claude הותקן, אבל נעצר מיד אחרי ההפעלה.`n`nכדי לראות למה, הפעל:`n$(Join-Path $PSScriptRoot 'setup.cmd') -Local"
+    }
+    if ($DryRun) {
+        $where = ''
+    } elseif ($state.useProject -eq 'yes') {
+        $where = 'פתח את הפרויקט של הלקוח ב-claude.ai וכתוב מה צריך לתקן.'
+        Say "Remote Control is running on computer $env:COMPUTERNAME. Work from the client's claude.ai project." 'Green'
+    } else {
+        $where = "פתח את claude.ai/code או את אפליקציית Claude, ובחר את הסשן:`n$SessionName"
+        Say "Remote Control is running on computer $env:COMPUTERNAME. In claude.ai/code or the Claude app, open the session: $SessionName" 'Green'
+    }
+    Say 'Run setup.cmd again to show or hide its window.' 'Gray'
+
+    # 9. The other ticked apps, now that Claude is usable --------------------
+    $appLines = @(Install-SelectedApps $selectedApps)
+    if (-not $DryRun) {
         # Full paths, each on its own line, so they can be pasted into Win+R (also over AnyDesk).
-        $tail = $(if ($scDir) { "`n`nבשולחן העבודה יש תיקייה Claude Support עם קיצורי דרך לשני הקבצים האלה. הניקוי מוחק אותה." } else { '' })
-        if ($appLines) { $tail = "`n`n" + ($appLines -join "`n") + $tail }
-        $tail = "$tail`n`nכדי להציג או להסתיר את החלון, הפעל שוב:`n$(Join-Path $PSScriptRoot 'setup.cmd')`n`nבסוף הביקור, הפעל (Win+R):`n$(Join-Path $PSScriptRoot 'cleanup.cmd')"
-        if ($state.useProject -eq 'yes') {
-            Say "Remote Control is running on computer $env:COMPUTERNAME. Work from the client's claude.ai project." 'Green'
-            $msg = "Claude פועל ברקע, בלי חלון.`n`nשם המחשב: $env:COMPUTERNAME`n`nפתח את הפרויקט של הלקוח ב-claude.ai וכתוב מה צריך לתקן.$tail"
-        } else {
-            Say "Remote Control is running on computer $env:COMPUTERNAME. In claude.ai/code or the Claude app, open the session: $SessionName" 'Green'
-            $msg = "Claude פועל ברקע, בלי חלון.`n`nשם המחשב: $env:COMPUTERNAME`n`nפתח את claude.ai/code או את אפליקציית Claude, ובחר את הסשן:`n$SessionName$tail"
-        }
-        Say 'Run setup.cmd again to show or hide its window.' 'Gray'
-        Show-Dialog $msg 'OK' 'Information' | Out-Null
+        $msg = "Claude פועל ברקע, בלי חלון.`n`nשם המחשב: $env:COMPUTERNAME`n`n$where"
+        if ($appLines) { $msg += "`n`n" + ($appLines -join "`n") }
+        if ($scDir) { $msg += "`n`nבשולחן העבודה יש תיקייה Claude Support עם קיצורי דרך לשני הקבצים האלה. הניקוי מוחק אותה." }
+        $msg += "`n`nכדי להציג או להסתיר את החלון, הפעל שוב:`n$(Join-Path $PSScriptRoot 'setup.cmd')`n`nבסוף הביקור, הפעל (Win+R):`n$(Join-Path $PSScriptRoot 'cleanup.cmd')"
+        Show-Dialog $msg 'OK' $(if ($AppsFailed) { 'Warning' } else { 'Information' }) | Out-Null
     }
     Write-Log 'setup finished'
     exit 0
